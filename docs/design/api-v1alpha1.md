@@ -551,8 +551,7 @@ and creates no route for `tools/call`.
 | `tenantRef` | Required, immutable reference to the owning Tenant. |
 | Backend endpoint | Address of the MCP server. The provider owner may change it without replacing publications or their grants. |
 | Discovery mode | The provider owner chooses broker discovery or per-user discovery. An MCP publication cannot override this choice. |
-| Discovery credential | Optional Secret reference for background discovery. Omit it if the server permits anonymous listing. It is not a tool-call credential. |
-| Per-user credential mode | Token exchange (recommended) or explicit passthrough, for both listing and calls. The publication cannot override the mode or redirect the exchange. |
+| Discovery credential | Optional credential for background discovery only, such as a Secret-backed API key or OAuth client credentials. Per-user discovery does not use a broker credential. |
 
 ### Discovery and credentials
 
@@ -561,21 +560,9 @@ names for the provider. Gateway authorization still determines which tools a
 caller may list and invoke. The broker does not read MCP publications or
 authorize users.
 
-With **per-user discovery**, the gateway uses the caller's `tools/list` result
-instead of the broker catalog for that provider. The same credential mode
-applies to upstream `tools/list` and `tools/call`:
-
-- **Token exchange:** Send a backend-specific access token issued on behalf
-  of the caller. Do not send the original token to the MCP server.
-- **Passthrough:** When explicitly enabled, send the validated caller access
-  token unchanged. The token must be intended for both the gateway and the
-  configured MCP server, and both must validate it for their own resource.
-  See the [proposal's security trade-off](api.md#55-mcp-publication-and-agent-routing-uc6).
-
-If the selected mode fails, omit that provider from the caller's list and
-fail calls to it. Do not fall back to passthrough, a service credential, or
-the broker catalog. Other providers remain available. The intent is to
-configure credential handling and discovery through policy where possible.
+With **per-user discovery**, the broker does not fetch a catalog for the
+provider. The gateway fetches `tools/list` on behalf of the caller using
+upstream authentication configured on the `MCP` publication.
 
 ### Namespace, validation and readiness
 
@@ -625,6 +612,7 @@ publication does not create a separate URL for the server.
 | `providerRef` | Required, immutable reference to an MCPProvider in the same namespace and Tenant. |
 | `prefix` | Optional public tool-name prefix for broker discovery; required and nonempty for per-user discovery. The author can add or change it in place. |
 | `governance` | Publication-level authorization that can narrow, but cannot widen, access granted by the gateway. |
+| `upstreamAuthentication` | Proposed configuration for credentials used on tool calls and on per-user list requests. It does not configure broker discovery. |
 
 ### Namespace, validation and publication
 
@@ -669,8 +657,20 @@ The AIGateway authenticates the client at `/mcp`. Tool authorization applies
 to both `tools/list` and `tools/call`: omit a tool the user cannot call and deny
 a direct call to it. A permission identifies the publication and the original
 backend tool name, not the public prefix. The publication is implicit in a
-rule on MCP. Neither gateway nor publication authorization may replace the
-user's credential with a service credential in per-user mode.
+rule on MCP.
+
+### Upstream authentication
+
+The `MCP` publication configures how the gateway authenticates to the backend
+for `tools/call`. With broker discovery, it can use a static API key from a
+Secret or exchange the caller's access token for a backend-specific token.
+Neither option affects the broker's background discovery.
+
+With per-user discovery, use token exchange or explicit passthrough for both
+upstream `tools/list` and `tools/call`. Passthrough requires a token intended
+for both the gateway and the configured MCP server. Both validate it for
+their own resource. On failure, do not fall back to the broker catalog,
+passthrough, or a service credential. See the [security trade-off in the proposal](api.md#55-mcp-publication-and-agent-routing-uc6).
 
 ### Example
 

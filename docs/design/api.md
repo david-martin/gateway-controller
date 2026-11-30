@@ -362,7 +362,7 @@ spec:
 
 `MCPProvider` and `MCP` separate backend registration from publication, as `ModelProvider` and `Model` do for inference. An `MCPProvider` configures how to reach a backend. Only a referencing `MCP` makes its tools available to clients.
 
-See the [worked MCP aggregation example](mcp.md) for broker discovery, separate tool-call credentials, and per-user discovery with token exchange.
+See the [worked MCP aggregation example](mcp.md) for broker discovery, separate tool-call credentials, and per-user discovery with token passthrough.
 
 - **Registration:** An `MCPProvider` registers a backend connection. A background discovery credential is optional: the broker can list tools anonymously if the backend permits it. A per-user provider does not need a background fetch to succeed before it can be published. Registration alone adds nothing to a client's `tools/list` and creates no client route.
 - **Gateway eligibility:** Automatic MCP configuration applies only to MCP-enabled `AIGateway` instances in the tenant whose Proxy the controller manages. A gateway using `spec.proxyRef` is excluded: the controller neither writes provider settings nor publishes tools on the external Proxy. It does not count that gateway toward `MCP` publication readiness.
@@ -387,14 +387,13 @@ See the [worked MCP aggregation example](mcp.md) for broker discovery, separate 
 - **Client access:** The `AIGateway` defines authentication for its `/mcp` endpoint. An `MCP` may further restrict access to its tools, but it cannot override a gateway denial. Tool authorization applies to both `tools/list` and `tools/call`: a tool the user is not allowed to call is omitted from their list, and a direct call is denied. Provider discovery credentials identify the gateway to the backend; they do not grant end users access. The data plane enforcement mechanism is outside the scope of this proposal.
 - **Tool permissions:** At both policy levels, a tool is identified by its `MCP` publication and its original backend name. The publication is implicit in a rule on `MCP`; an `AIGateway` rule can name it explicitly. If `finance_` changes to `billing_`, clients see `billing_search` instead of `finance_search`, but the permission for `search` on that publication is unchanged.
 
-**Discovery:** The `MCPProvider` owner chooses how the gateway obtains the tool list. With broker discovery, the broker fetches one tool catalog for the provider, anonymously or with a discovery credential. With per-user discovery, ignore the broker catalog for this provider: fetch `tools/list` on behalf of the requesting user and aggregate the result with the other publications on the same `AIGateway`. The `MCP` publication cannot override the provider's discovery mode or per-user credential settings.
+**Discovery:** The `MCPProvider` selects broker or per-user discovery. With broker discovery, the broker fetches one catalog using the provider's background discovery credentials, if configured. It does not use the caller's credential or the publication's upstream authentication. With per-user discovery, the broker does not fetch a catalog for the provider. The gateway fetches `tools/list` on behalf of the caller and aggregates the result with the other publications.
 
-**Credentials sent to the MCP server:** The `AIGateway` authenticates the caller. Gateway and publication authorization still apply to listing and calling tools. The broker's discovery credential is for background discovery only. Anonymous discovery does not imply anonymous calls.
+**Credentials sent to the MCP server:** The `AIGateway` authenticates the caller. Gateway and publication authorization still apply to tool listing and calls. The `MCP` publication configures upstream authentication for `tools/call` and, when the provider uses per-user discovery, for upstream `tools/list` as well. The `MCPProvider` configures only background discovery credentials.
 
-For per-user discovery, the `MCPProvider` selects how to authenticate both upstream `tools/list` and `tools/call`:
-
-- **Token exchange (recommended):** A configured service, such as an RFC 8693 endpoint, exchanges the client access token for a token issued for the target MCP server on behalf of the user. Only the replacement token goes to the server.
-- **Passthrough (explicit opt-in):** Forward the caller's validated access token unchanged to the configured MCP server for both operations. Use this only in a deployment where the issuer intentionally issues a token valid for both the gateway and that server, and both validate the token for their own resource. A gateway-only token must not be forwarded.
+- **Static API key:** For a broker-discovered publication, the gateway can use a Secret-backed API key for calls after authenticating the caller. This substitutes a shared backend credential; it does not exchange tokens or preserve the caller's identity at the backend.
+- **Token exchange (recommended for per-user identity):** A configured service, such as an RFC 8693 endpoint, exchanges the client access token for a token issued for the target MCP server on behalf of the user. Only the replacement token goes to the server.
+- **Passthrough (explicit opt-in):** Forward the caller's validated access token unchanged to the configured MCP server. Use this only when the issuer intentionally issues a token valid for both the gateway and that server, and both validate the token for their own resource. A gateway-only token must not be forwarded.
 
 The [MCP security guidance](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices#token-passthrough) calls token passthrough an anti-pattern. Its example is an MCP server relaying a token to the downstream API its tools control. The boundary here is between an aggregating gateway and the MCP server that owns the user's tool list. Requiring exchange can be counterintuitive when that server already accepts the user's token and can determine which tools the user should see. That difference does not remove the audience, replay, or credential exposure risks. Prefer exchange, and do not treat this opt-in as permission for an MCP server to forward the token to the APIs its tools control.
 
@@ -402,7 +401,7 @@ Before enabling passthrough, operators should identify their authentication and 
 
 The intent is to configure per-user discovery and credential handling through policy where possible. The proposal does not prescribe which data plane component performs the exchange or issues the backend `tools/list` request.
 
-If the selected per-user credential mode fails for a provider, omit its tools from that user's aggregate list and fail calls to it. Other providers remain available. Never fall back from exchange to passthrough or substitute the broker catalog or a service credential. A per-user credential failure does not change `MCP` readiness.
+If upstream authentication fails, fail the call. For per-user discovery, also omit that publication's tools when the caller's upstream list cannot be fetched. For broker discovery, an individual call credential failure does not change the broker catalog. Never fall back from exchange to passthrough or substitute a shared credential for a per-user request. These runtime failures do not change `MCP` readiness.
 
 Agent routing is separate:
 
