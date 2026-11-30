@@ -537,11 +537,160 @@ spec:
 Spikes may assess filter changes needed for provider weighting and failover in a
 later iteration.
 
-## MCPProvider and MCP
+## MCPProvider
 
-`MCPProvider` registers a tenant's backend and configures discovery. It does not publish tools or enable client routing. `MCP` references a provider in the same tenant and publishes its tools through `/mcp` on the tenant's MCP-enabled gateways whose Proxy the controller manages.
+### Definition
 
-See [MCP publication and routing](api.md#55-mcp-publication-and-agent-routing-uc6) for the resource lifecycle and authorization rules. The split defines resource responsibilities, not the final v1alpha1 field shapes.
+An MCPProvider registers an MCP server for a Tenant. It configures the
+discovery broker and the backend settings that the Tenant's eligible gateways
+need for routing. Registration alone adds nothing to a client's `tools/list`
+and creates no route for `tools/call`.
+
+| Configuration | Purpose |
+| --- | --- |
+| `tenantRef` | Required, immutable reference to the owning Tenant. |
+| Backend endpoint | Address of the MCP server. The provider owner may change it without replacing publications or their grants. |
+| Discovery mode | The provider owner chooses broker discovery or per-user discovery. An MCP publication cannot override this choice. |
+| Discovery credential | Optional Secret reference for background discovery. Omit it if the server permits anonymous listing. It is not a tool-call credential. |
+| Token exchange | In per-user mode, identifies how to obtain a credential for this backend on behalf of the caller. The publication cannot redirect the exchange. |
+
+### Discovery and credentials
+
+With **broker discovery**, the broker fetches one catalog of original tool
+names for the provider. Gateway authorization still determines which tools a
+caller may list and invoke. The broker does not read MCP publications or
+authorize users.
+
+With **per-user discovery**, the gateway uses the caller's backend-specific
+`tools/list` result instead of the broker catalog for that provider. Both
+`tools/list` and `tools/call` require a token issued for that backend on behalf
+of the caller. Only the exchanged token goes to the MCP server. If exchange
+fails, omit that provider from the caller's list and fail calls to it; do not
+substitute the shared catalog, the original token, or a service credential.
+Other providers remain available. The intent is to configure exchange and
+discovery through policy where possible; the policy shape and the component
+that performs the exchange and fetch are not prescribed.
+
+### Namespace, validation and readiness
+
+- `tenantRef` resolves in the provider's namespace. A configured discovery
+  Secret must resolve there and be authorized for use by the Tenant.
+- A provider can be ready before any MCP or MCP-enabled gateway exists. When
+  a gateway becomes eligible, the controller writes its backend settings there.
+- A missing referenced Secret blocks readiness. A runtime discovery failure
+  does not: [readiness](#readiness-by-resource) describes configuration, not
+  backend health or the contents of a catalog.
+
+### Example
+
+This provider registers a server that allows anonymous background discovery.
+The endpoint and discovery field shapes in the examples are illustrative.
+
+```yaml
+apiVersion: aigateway.praxis.io/v1alpha1
+kind: MCPProvider
+metadata:
+  name: finance-tools
+  namespace: team-alpha
+spec:
+  tenantRef:
+    name: team-alpha
+  endpoint: https://finance-tools.team-alpha.svc/mcp
+  discovery:
+    mode: Broker
+```
+
+### Out of scope
+
+- Publishing tools, assigning public name prefixes, or granting client access
+  through MCPProvider.
+- Passing the original client token through to the backend.
+
+## MCP
+
+### Definition
+
+An MCP publishes one MCPProvider through the `/mcp` endpoint on each eligible
+gateway in its Tenant. Clients use that endpoint to list tools and call them;
+publication does not create a separate URL for the server.
+
+| Field | Purpose |
+| --- | --- |
+| `tenantRef` | Required, immutable reference to the owning Tenant. |
+| `providerRef` | Required, immutable reference to an MCPProvider in the same namespace and Tenant. |
+| `prefix` | Optional public tool-name prefix for broker discovery; required and nonempty for per-user discovery. The author can add or change it in place. |
+| `governance` | Publication-level authorization that can narrow, but cannot widen, access granted by the gateway. |
+
+### Namespace, validation and publication
+
+Like Model, MCP references its Tenant rather than an AIGateway. An eligible
+gateway has MCP enabled and a controller-managed Proxy. The proposal excludes
+gateways using `spec.proxyRef` from automatic configuration and readiness;
+this exclusion is a [PR discussion point](api.md#55-mcp-publication-and-agent-routing-uc6).
+
+The MCP and MCPProvider may be created in either order. If the referenced
+provider is missing, the MCP remains unpublished with `Ready=False`, reason
+`DependencyNotReady`, and a message naming the provider. With no eligible
+gateway it reports the same reason and identifies the missing dependency.
+Provider and gateway changes trigger reconciliation without reapplying the MCP.
+A per-user publication without a prefix is not ready and contributes no routes.
+
+If configuration succeeds on only some eligible gateways, those configurations
+remain in place. The MCP reports `Ready=False` and names the outstanding
+gateways. Deleting the MCP removes only its publication from generated config;
+deleting the provider also withdraws the publication but leaves the MCP intact.
+Withdrawal takes effect on each gateway when Praxis loads the new config.
+
+### Tool names and conflicts
+
+Without a prefix, broker-discovered tools retain their backend names. With
+`prefix: finance_`, clients call `finance_search` and the backend receives
+`search`. Changing the prefix changes the public name, not the permission.
+
+- **Duplicate nonempty prefix on a gateway:** earliest MCP creation timestamp
+  wins; lower UID breaks a tie. The same rule applies after prefix edits. The
+  loser is unpublished with `Ready=False`, reason `PrefixConflict`.
+- **Broker catalog update:** if a new public name conflicts with one already
+  served by another publication, report it and reject that publication's whole
+  tool-list update. Keep the previous tools and routes.
+- **Per-user list:** authorized entries may have the same public name. On a
+  call, prefer an exact tool route; otherwise select the longest matching
+  publication prefix. Authorize the selected publication and original tool
+  name before forwarding. Runtime catalog collisions do not change readiness.
+
+### Authentication and authorization
+
+The AIGateway authenticates the client at `/mcp`. Tool authorization applies
+to both `tools/list` and `tools/call`: omit a tool the user cannot call and deny
+a direct call to it. A permission identifies the publication and the original
+backend tool name, not the public prefix. The publication is implicit in a
+rule on MCP. Neither gateway nor publication policy may substitute a service
+credential for the user's exchanged token in per-user mode.
+
+### Example
+
+This publication exposes the provider above. If its catalog contains `search`,
+an authorized caller sees `finance_search` on the Tenant's `/mcp` endpoint.
+
+```yaml
+apiVersion: aigateway.praxis.io/v1alpha1
+kind: MCP
+metadata:
+  name: finance
+  namespace: team-alpha
+spec:
+  tenantRef:
+    name: team-alpha
+  providerRef:
+    name: finance-tools
+  prefix: finance_
+```
+
+### Out of scope
+
+- Publishing a curated subset of tools independently of caller permissions
+  (a virtual MCP server).
+- A client URL per backend or a gateway selector on the publication.
 
 ## Agent
 
