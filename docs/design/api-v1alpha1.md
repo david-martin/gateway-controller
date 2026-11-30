@@ -25,7 +25,7 @@ recreating the resource. This preserves its isolation and authorization basis.
 
 ## Status and readiness
 
-Tenant, AIGateway, ModelProvider, and Model expose one condition type in v1alpha1:
+Tenant, AIGateway, ModelProvider, Model, MCPProvider, and MCP expose one condition type in v1alpha1:
 `Ready`. The controller writes `status.conditions` through the status subresource.
 Conditions use the standard Kubernetes
 [`metav1.Condition`](https://github.com/kubernetes/apimachinery/blob/master/pkg/apis/meta/v1/types.go)
@@ -53,10 +53,14 @@ readiness for the current specification.
 | AIGateway | Its Tenant is ready, gateway configuration and required references are valid, the generated configuration is applied, and the backing runtime reports ready for that configuration. |
 | ModelProvider | Its Tenant is ready, its format and connection target are valid, any Service reference resolves, and configured credential references and Secret keys resolve and are authorized. |
 | Model | Its Tenant and referenced ModelProviders are ready, its configuration is valid, it wins any published-name conflict, and it is configured on every inference-enabled gateway belonging to its Tenant, each of which must be ready. |
+| MCPProvider | Required references resolve, and the controller has written valid discovery broker configuration and the required backend settings for each eligible gateway. No gateway or MCP publication is required. |
+| MCP | The provider reference resolves to a ready MCPProvider in the same Tenant, the publication is valid, and the controller has written it into the Praxis configuration for every eligible gateway. At least one eligible gateway is required. |
 
 A Model with no inference-enabled gateways has `Ready=False`, reason
 `DependencyNotReady`, and a message explaining why. Tenant and ModelProvider
 readiness require no consumers.
+
+For MCP, an eligible gateway is an MCP-enabled AIGateway in the Tenant whose Proxy the controller manages. If none exists, the MCP reports `Ready=False` with reason `DependencyNotReady`. For both MCP resources, `Ready=True` confirms configuration only. It does not confirm that Praxis loaded the files, that the backend is reachable, or that a request succeeded.
 
 ### Example
 
@@ -533,19 +537,11 @@ spec:
 Spikes may assess filter changes needed for provider weighting and failover in a
 later iteration.
 
-## MCPServer
+## MCPProvider and MCP
 
-### Definition
+`MCPProvider` registers a tenant's backend and configures discovery. It does not publish tools or enable client routing. `MCP` references a provider in the same tenant and publishes its tools through `/mcp` on the tenant's MCP-enabled gateways whose Proxy the controller manages.
 
-Pending discussion.
-
-### Example
-
-Pending discussion.
-
-### Out of scope
-
-Pending discussion; no exclusions agreed yet.
+See [MCP publication and routing](api.md#55-mcp-publication-and-agent-routing-uc6) for the resource lifecycle and authorization rules. The split defines resource responsibilities, not the final v1alpha1 field shapes.
 
 ## Agent
 
