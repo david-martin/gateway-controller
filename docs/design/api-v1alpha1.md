@@ -549,15 +549,14 @@ and creates no route for `tools/call`.
 | Configuration | Purpose |
 | --- | --- |
 | `tenantRef` | Required, immutable reference to the owning Tenant. |
-| Backend endpoint | Address of the MCP server. The provider owner may change it without replacing publications or their grants. |
+| Backend endpoint | Address of the MCP server. The provider owner may change it without replacing publications. |
 | Discovery mode | The provider owner chooses broker discovery or per-user discovery. An MCP publication cannot override this choice. |
 | Discovery credential | Optional credential for background discovery only, such as a Secret-backed API key or OAuth client credentials. Per-user discovery does not use a broker credential. |
 
 ### Discovery and credentials
 
 With **broker discovery**, the broker fetches one catalog of original tool
-names for the provider. Gateway authorization still determines which tools a
-caller may list and invoke. The broker does not read MCP publications or
+names for the provider. The broker does not read MCP publications or
 authorize users.
 
 With **per-user discovery**, the broker does not fetch a catalog for the
@@ -611,7 +610,6 @@ publication does not create a separate URL for the server.
 | `tenantRef` | Required, immutable reference to the owning Tenant. |
 | `providerRef` | Required, immutable reference to an MCPProvider in the same namespace and Tenant. |
 | `prefix` | Optional public tool-name prefix for broker discovery; required and nonempty for per-user discovery. The author can add or change it in place. |
-| `governance` | Publication-level authorization that can narrow, but cannot widen, access granted by the gateway. |
 | `upstreamAuthentication` | Proposed configuration for credentials used on tool calls and on per-user list requests. It does not configure broker discovery. |
 
 ### Namespace, validation and publication
@@ -638,7 +636,8 @@ Withdrawal takes effect on each gateway when Praxis loads the new config.
 
 Without a prefix, broker-discovered tools retain their backend names. With
 `prefix: finance_`, clients call `finance_search` and the backend receives
-`search`. Changing the prefix changes the public name, not the permission.
+`search`. Any native policy that matches the public name must be updated
+when the prefix changes.
 
 - **Duplicate nonempty prefix on a gateway:** earliest MCP creation timestamp
   wins; lower UID breaks a tie. The same rule applies after prefix edits. The
@@ -646,18 +645,17 @@ Without a prefix, broker-discovered tools retain their backend names. With
 - **Broker catalog update:** if a new public name conflicts with one already
   served by another publication, report it and reject that publication's whole
   tool-list update. Keep the previous tools and routes.
-- **Per-user list:** authorized entries may have the same public name. On a
-  call, prefer an exact tool route; otherwise select the longest matching
-  publication prefix. Authorize the selected publication and original tool
-  name before forwarding. Runtime catalog collisions do not change readiness.
+- **Per-user list:** entries may have the same public name. On a call, prefer
+  an exact tool route; otherwise select the longest matching publication
+  prefix. Runtime catalog collisions do not change readiness.
 
 ### Authentication and authorization
 
-The AIGateway authenticates the client at `/mcp`. Tool authorization applies
-to both `tools/list` and `tools/call`: omit a tool the user cannot call and deny
-a direct call to it. A permission identifies the publication and the original
-backend tool name, not the public prefix. The publication is implicit in a
-rule on MCP.
+The AIGateway authenticates the client at `/mcp`. Tool authorization is TBD.
+This iteration adds no MCP-specific authorization fields to AIGateway or MCP.
+The [native Praxis policy example](mcp.md#tool-authorization-exploration) shows
+CEL call checks. Applying the same decision to individual `tools/list` entries
+is still open.
 
 ### Upstream authentication
 

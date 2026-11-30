@@ -139,7 +139,7 @@ spec:
 
 1. For `old-things`, the broker reads `old-things-discovery` and sends `tools/list` with `X-Discovery-Key`. It does not use the tool-call key.
 2. For `new-things`, the broker reads the client ID and client secret from `new-things-oauth` and sends a client credentials request to the configured token URL. It sends `tools/list` with the resulting bearer token. The issuer sets the token lifetime; if it issues a long-lived token, the broker can reuse it and obtain a replacement before it expires. `peruser-things` has no background discovery request or credential.
-3. The broker keeps a separate catalog of original tool names for each broker-discovered provider. When a client sends `tools/list` to `/mcpstuff`, the gateway authenticates the caller, combines the published broker catalogs with the caller's `peruser-things` catalog, and applies any configured tool authorization. If all three servers return `search` for that caller, the list includes `old_things_search`, `new_things_search`, and `peruser_things_search`. The broker does not receive the caller's token.
+3. The broker keeps a separate catalog of original tool names for each broker-discovered provider. When a client sends `tools/list` to `/mcpstuff`, the gateway authenticates the caller and combines the published broker catalogs with the caller's `peruser-things` catalog. If all three servers return `search`, the three public names are `old_things_search`, `new_things_search`, and `peruser_things_search`. The broker does not receive the caller's token. Per-tool filtering of the aggregate list is still open.
 
 ## Tool calls to `old-things`
 
@@ -157,9 +157,39 @@ The call uses **credential substitution**, not per-user token exchange. Every au
 ## Per-user discovery and calls to `peruser-things`
 
 1. The issuer intentionally issues the caller an access token valid for both the gateway and `peruser-things`. The client presents it at `/mcpstuff`. The gateway validates the token for its own resource and checks that it is also intended for the configured MCP server before forwarding it.
-2. For `tools/list`, the gateway forwards the unchanged bearer token to `peruser-things`. The server validates the token for its own resource and returns that caller's tools. The gateway prefixes the names and applies any configured tool authorization before adding them to the aggregate list. No broker catalog is used for this provider.
-3. For `tools/call` to `peruser_things_search`, the gateway applies any configured tool authorization to `search` on the `peruser-things` publication. If allowed, it forwards `search` with the same bearer token. The server validates the token for its own resource.
+2. For `tools/list`, the gateway forwards the unchanged bearer token to `peruser-things`. The server validates the token for its own resource and returns that caller's tools. The gateway prefixes the names before adding them to the aggregate list. No broker catalog is used for this provider.
+3. For `tools/call` to `peruser_things_search`, the gateway checks any configured Praxis call policy before forwarding `search` with the same bearer token. The server validates the token for its own resource.
 
 If the token is valid only for the gateway, do not forward it. Omit `peruser-things` from the caller's list and reject calls to it without falling back to a shared credential. The two broker-discovered providers remain available.
 
 Passthrough is an explicit opt-in. Review which components receive the token and which trust boundaries it crosses. [The proposal recommends token exchange](api.md#55-mcp-publication-and-agent-routing-uc6) when the gateway and MCP server should not accept the same credential.
+
+## Tool authorization exploration
+
+Tool authorization is TBD. This example shows the native Praxis policy fragment as it would appear in the MCP chain's policy file, not a field on `AIGateway` or `MCP`. Keep the generated JWT authentication configuration and use the [Keycloak claim mapper](https://github.com/praxis-proxy/policy/blob/main/crates/builtins/src/plugins/identity_jwt/presets/keycloak.json) to populate `subject.roles` from the verified access token's `realm_access.roles` claim.
+
+```yaml
+routes:
+  - tool: old_things_search
+    authorization:
+      pre_invocation:
+        - cel:
+            expr: >-
+              has(subject.roles) &&
+              'things-reader' in subject.roles &&
+              'legacy-reader' in subject.roles
+  - tool: new_things_search
+    authorization:
+      pre_invocation:
+        - cel:
+            expr: "has(subject.roles) && 'things-reader' in subject.roles"
+  - tool: peruser_things_search
+    authorization:
+      pre_invocation:
+        - cel:
+            expr: "has(subject.roles) && 'things-reader' in subject.roles"
+```
+
+These [native APL tool routes](https://github.com/praxis-proxy/praxis/blob/main/docs/filters/http/security/policy.md) assume the classifier presents the public tool name to the policy filter before prefix stripping. A caller with `things-reader` passes the call check for `new_things_search` and `peruser_things_search`. Calling `old_things_search` also requires `legacy-reader`; if the check fails, the gateway does not send the backend API key.
+
+`pre_invocation` checks calls only. These rules do not filter `tools/list` or produce the allowed-tool set that the Praxis MCP POC uses. The open question is how to apply the same policy to each list candidate so that tools a caller cannot invoke are also omitted.
