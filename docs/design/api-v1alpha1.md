@@ -552,7 +552,7 @@ and creates no route for `tools/call`.
 | Backend endpoint | Address of the MCP server. The provider owner may change it without replacing publications or their grants. |
 | Discovery mode | The provider owner chooses broker discovery or per-user discovery. An MCP publication cannot override this choice. |
 | Discovery credential | Optional Secret reference for background discovery. Omit it if the server permits anonymous listing. It is not a tool-call credential. |
-| Token exchange | In per-user mode, identifies how to obtain a credential for this backend on behalf of the caller. The publication cannot redirect the exchange. |
+| Per-user credential mode | Token exchange (recommended) or explicit passthrough, for both listing and calls. The publication cannot override the mode or redirect the exchange. |
 
 ### Discovery and credentials
 
@@ -561,15 +561,21 @@ names for the provider. Gateway authorization still determines which tools a
 caller may list and invoke. The broker does not read MCP publications or
 authorize users.
 
-With **per-user discovery**, the gateway uses the caller's backend-specific
-`tools/list` result instead of the broker catalog for that provider. Both
-`tools/list` and `tools/call` require a token issued for that backend on behalf
-of the caller. Only the exchanged token goes to the MCP server. If exchange
-fails, omit that provider from the caller's list and fail calls to it; do not
-substitute the shared catalog, the original token, or a service credential.
-Other providers remain available. The intent is to configure exchange and
-discovery through policy where possible; the policy shape and the component
-that performs the exchange and fetch are not prescribed.
+With **per-user discovery**, the gateway uses the caller's `tools/list` result
+instead of the broker catalog for that provider. The same credential mode
+applies to upstream `tools/list` and `tools/call`:
+
+- **Token exchange:** Send a backend-specific access token issued on behalf
+  of the caller. Do not send the original token to the MCP server.
+- **Passthrough:** When explicitly enabled, send the validated caller access
+  token unchanged. The token must be intended for both the gateway and the
+  configured MCP server, and both must validate it for their own resource.
+  See the [proposal's security trade-off](api.md#55-mcp-publication-and-agent-routing-uc6).
+
+If the selected mode fails, omit that provider from the caller's list and
+fail calls to it. Do not fall back to passthrough, a service credential, or
+the broker catalog. Other providers remain available. The intent is to
+configure credential handling and discovery through policy where possible.
 
 ### Namespace, validation and readiness
 
@@ -604,7 +610,6 @@ spec:
 
 - Publishing tools, assigning public name prefixes, or granting client access
   through MCPProvider.
-- Passing the original client token through to the backend.
 
 ## MCP
 
@@ -664,8 +669,8 @@ The AIGateway authenticates the client at `/mcp`. Tool authorization applies
 to both `tools/list` and `tools/call`: omit a tool the user cannot call and deny
 a direct call to it. A permission identifies the publication and the original
 backend tool name, not the public prefix. The publication is implicit in a
-rule on MCP. Neither gateway nor publication policy may substitute a service
-credential for the user's exchanged token in per-user mode.
+rule on MCP. Neither gateway nor publication authorization may replace the
+user's credential with a service credential in per-user mode.
 
 ### Example
 
