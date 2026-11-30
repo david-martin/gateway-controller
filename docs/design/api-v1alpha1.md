@@ -686,6 +686,8 @@ spec:
   prefix: finance_
 ```
 
+See the [worked MCP aggregation example](mcp.md) for the full Tenant and gateway configuration and the discovery and tool-call flows.
+
 ### Out of scope
 
 - Publishing a curated subset of tools independently of caller permissions

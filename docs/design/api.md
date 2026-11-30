@@ -362,6 +362,8 @@ spec:
 
 `MCPProvider` and `MCP` separate backend registration from publication, as `ModelProvider` and `Model` do for inference. An `MCPProvider` configures how to reach a backend. Only a referencing `MCP` makes its tools available to clients.
 
+See the [worked MCP aggregation example](mcp.md) for two providers with separate discovery and tool-call credentials.
+
 - **Registration:** An `MCPProvider` registers a backend connection. A background discovery credential is optional: the broker can list tools anonymously if the backend permits it. A per-user provider does not need a background fetch to succeed before it can be published. Registration alone adds nothing to a client's `tools/list` and creates no client route.
 - **Gateway eligibility:** Automatic MCP configuration applies only to MCP-enabled `AIGateway` instances in the tenant whose Proxy the controller manages. A gateway using `spec.proxyRef` is excluded: the controller neither writes provider settings nor publishes tools on the external Proxy. It does not count that gateway toward `MCP` publication readiness.
   **Important PR discussion:** Should `spec.proxyRef` opt a gateway out of automatic MCP publication and readiness accounting? This proposal says yes to preserve the external Proxy owner's control of its configuration.
