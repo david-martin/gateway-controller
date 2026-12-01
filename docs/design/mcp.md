@@ -99,12 +99,14 @@ metadata:
   namespace: things
 spec:
   tenantRef: { name: things }
-  providerRef: { name: old-things }
+  providers:
+    - providerRef: { name: old-things }
   prefix: old_things_
-  upstreamAuthentication:
-    type: APIKey
-    header: X-Tool-Call-Key
-    secretRef: { name: old-things-calls, key: api-key }
+  governance:
+    authentication:
+      type: APIKey
+      header: X-Tool-Call-Key
+      secretRef: { name: old-things-calls, key: api-key }
 ---
 apiVersion: aigateway.praxis.io/v1alpha1
 kind: MCP
@@ -113,14 +115,16 @@ metadata:
   namespace: things
 spec:
   tenantRef: { name: things }
-  providerRef: { name: new-things }
+  providers:
+    - providerRef: { name: new-things }
   prefix: new_things_
-  upstreamAuthentication:
-    type: RFC8693
-    tokenURL: https://sso.example.com/realms/things/protocol/openid-connect/token
-    clientID: things-gateway-exchange
-    clientSecretRef: { name: new-things-exchange, key: client-secret }
-    resource: https://new-things.example.com/mcp
+  governance:
+    authentication:
+      type: RFC8693
+      tokenURL: https://sso.example.com/realms/things/protocol/openid-connect/token
+      clientID: things-gateway-exchange
+      clientSecretRef: { name: new-things-exchange, key: client-secret }
+      resource: https://new-things.example.com/mcp
 ---
 apiVersion: aigateway.praxis.io/v1alpha1
 kind: MCP
@@ -129,10 +133,12 @@ metadata:
   namespace: things
 spec:
   tenantRef: { name: things }
-  providerRef: { name: peruser-things }
+  providers:
+    - providerRef: { name: peruser-things }
   prefix: peruser_things_
-  upstreamAuthentication:
-    type: Passthrough
+  governance:
+    authentication:
+      type: Passthrough
 ```
 
 ## Background discovery and client listing

@@ -608,9 +608,11 @@ publication does not create a separate URL for the server.
 | Field | Purpose |
 | --- | --- |
 | `tenantRef` | Required, immutable reference to the owning Tenant. |
-| `providerRef` | Required, immutable reference to an MCPProvider in the same namespace and Tenant. |
+| `providers` | Exactly one upstream provider mapping in v1alpha1. |
+| `providers[].providerRef` | Required, immutable reference to an MCPProvider in the same namespace and Tenant. |
 | `prefix` | Optional public tool-name prefix for broker discovery; required and nonempty for per-user discovery. The author can add or change it in place. |
-| `upstreamAuthentication` | Proposed configuration for credentials used on tool calls and on per-user list requests. It does not configure broker discovery. |
+| `governance` | Inline publication governance. This iteration defines upstream authentication only. |
+| `governance.authentication` | Proposed configuration for credentials used on tool calls and on per-user list requests. It does not configure client authentication or broker discovery. |
 
 ### Namespace, validation and publication
 
@@ -659,9 +661,10 @@ is still open.
 
 ### Upstream authentication
 
-The `MCP` publication configures how the gateway authenticates to the backend
-for `tools/call`. With broker discovery, it can use a static API key from a
-Secret or exchange the caller's access token for a backend-specific token.
+`MCP.spec.governance.authentication` configures how the gateway authenticates to
+the backend for `tools/call`; it does not override client authentication on
+`AIGateway`. With broker discovery, the gateway can use a static API key from
+a Secret or exchange the caller's access token for a backend-specific token.
 Neither option affects the broker's background discovery.
 
 With per-user discovery, use token exchange or explicit passthrough for both
@@ -684,8 +687,9 @@ metadata:
 spec:
   tenantRef:
     name: team-alpha
-  providerRef:
-    name: finance-tools
+  providers:
+    - providerRef:
+        name: finance-tools
   prefix: finance_
 ```
 
@@ -696,6 +700,7 @@ See the [worked MCP aggregation example](mcp.md) for the full Tenant and gateway
 - Publishing a curated subset of tools independently of caller permissions
   (a virtual MCP server).
 - A client URL per backend or a gateway selector on the publication.
+- Multiple providers on one MCP publication.
 
 ## Agent
 
