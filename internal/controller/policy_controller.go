@@ -7,7 +7,6 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -18,7 +17,16 @@ import (
 	proxyv1alpha1 "github.com/praxis-proxy/gateway-controller/api/proxy/v1alpha1"
 )
 
+// IndexPolicyRef indexes Proxy objects by the "namespace/name" keys of
+// the policies their specs reference. The policy controller lists
+// against it to compute UsedBy.
 const IndexPolicyRef = ".spec.filterChains.policyRef"
+
+// IndexProgrammedBy indexes Policy objects by the "namespace/name"
+// keys of the proxies that have rendered them into published
+// configuration. The proxy controller lists against it to find
+// policies it must remove itself from when a reference is dropped.
+const IndexProgrammedBy = ".status.programmedBy"
 
 type PolicyReconciler struct {
 	client.Client
@@ -36,7 +44,14 @@ func (r *PolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if err := r.Get(ctx, req.NamespacedName, &policy); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	patch := client.MergeFrom(policy.DeepCopy())
+	// Policy status has two writers: this controller owns Accepted,
+	// EffectiveRevision and UsedBy, while the proxy controller writes
+	// ProgrammedBy and the Programmed condition. A merge patch
+	// replaces the conditions list wholesale, so a patch computed from
+	// a read that predates the other writer's write would erase its
+	// condition. The optimistic lock turns that into a conflict the
+	// workqueue retries from a fresh read.
+	patch := client.MergeFromWithOptions(policy.DeepCopy(), client.MergeFromWithOptimisticLock{})
 
 	log.V(1).Info("reconciling policy")
 
@@ -88,7 +103,13 @@ func (r *PolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 }
 
 func SetupIndexes(ctx context.Context, indexer client.FieldIndexer) error {
-	return indexer.IndexField(ctx, &proxyv1alpha1.Proxy{}, IndexPolicyRef, extractPolicyRefs)
+	if err := indexer.IndexField(ctx, &proxyv1alpha1.Proxy{}, IndexPolicyRef, extractPolicyRefs); err != nil {
+		return fmt.Errorf("index proxy policy refs: %w", err)
+	}
+	if err := indexer.IndexField(ctx, &proxyv1alpha1.Policy{}, IndexProgrammedBy, extractProgrammedBy); err != nil {
+		return fmt.Errorf("index policy programmedBy: %w", err)
+	}
+	return nil
 }
 
 func extractPolicyRefs(obj client.Object) []string {
@@ -97,19 +118,18 @@ func extractPolicyRefs(obj client.Object) []string {
 		return nil
 	}
 	var refs []string
-	seen := make(map[string]bool)
-	for _, chain := range proxy.Spec.FilterChains {
-		for _, entry := range chain.Filters {
-			if isPolicyRef(entry.Ref) {
-				key := refNamespace(entry.Ref, proxy.Namespace) + "/" + entry.Ref.Name
-				if !seen[key] {
-					seen[key] = true
-					refs = append(refs, key)
-				}
-			}
-		}
+	for _, nn := range referencedPolicyKeys(proxy) {
+		refs = append(refs, nn.String())
 	}
 	return refs
+}
+
+func extractProgrammedBy(obj client.Object) []string {
+	policy, ok := obj.(*proxyv1alpha1.Policy)
+	if !ok {
+		return nil
+	}
+	return policy.Status.ProgrammedBy
 }
 
 func (r *PolicyReconciler) mapProxyToPolicies(ctx context.Context, obj client.Object) []reconcile.Request {
@@ -117,21 +137,9 @@ func (r *PolicyReconciler) mapProxyToPolicies(ctx context.Context, obj client.Ob
 	if !ok {
 		return nil
 	}
-	seen := make(map[types.NamespacedName]bool)
 	var requests []reconcile.Request
-	for _, chain := range proxy.Spec.FilterChains {
-		for _, entry := range chain.Filters {
-			if isPolicyRef(entry.Ref) {
-				nn := types.NamespacedName{
-					Name:      entry.Ref.Name,
-					Namespace: refNamespace(entry.Ref, proxy.Namespace),
-				}
-				if !seen[nn] {
-					seen[nn] = true
-					requests = append(requests, reconcile.Request{NamespacedName: nn})
-				}
-			}
-		}
+	for _, nn := range referencedPolicyKeys(proxy) {
+		requests = append(requests, reconcile.Request{NamespacedName: nn})
 	}
 	return requests
 }

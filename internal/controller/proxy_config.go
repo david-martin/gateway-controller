@@ -301,11 +301,35 @@ type renderedConfig struct {
 	// them into the Praxis container are owned by separate tasks
 	// (#19 and #20), which build on this collection.
 	PolicyDocuments map[string]string
+
+	// RenderedPolicies records the render state of each Policy the
+	// render consumed, keyed by policy identity: the generation whose
+	// document the rendered configuration contains, and the UID of the
+	// object it was read from. ProgrammedBy bookkeeping reports these
+	// generations — not the policy's current generation — so status
+	// never claims a generation the published configuration did not
+	// render, and detects a policy replaced between the render and the
+	// bookkeeping write by its UID.
+	RenderedPolicies map[types.NamespacedName]renderedPolicy
+}
+
+// renderedPolicy is the state of one Policy as a render consumed it.
+type renderedPolicy struct {
+	// Generation is the policy generation whose document the render
+	// embedded in the configuration.
+	Generation int64
+
+	// UID identifies the object the document was read from; a
+	// different UID at bookkeeping time means the policy was replaced.
+	UID types.UID
 }
 
 func renderProxyConfig(ctx context.Context, reader client.Reader, spec *proxyv1alpha1.ProxySpec, namespace string, primary corev1.IPFamily) (*renderedConfig, error) {
 	cfg := nativeConfig{}
-	rendered := &renderedConfig{PolicyDocuments: map[string]string{}}
+	rendered := &renderedConfig{
+		PolicyDocuments:  map[string]string{},
+		RenderedPolicies: map[types.NamespacedName]renderedPolicy{},
+	}
 
 	if spec.Admin != nil {
 		cfg.Admin = &nativeAdmin{Address: spec.Admin.Address}
@@ -354,7 +378,7 @@ func renderProxyConfig(ctx context.Context, reader client.Reader, spec *proxyv1a
 			}
 			nc.Filters = make([]map[string]any, 0, len(chain.Filters))
 			for _, entry := range chain.Filters {
-				f, err := renderFilterEntry(ctx, reader, &entry, namespace, rendered.PolicyDocuments)
+				f, err := renderFilterEntry(ctx, reader, &entry, namespace, rendered)
 				if err != nil {
 					return nil, fmt.Errorf("chain %q filter %q: %w", chain.Name, entry.Name, err)
 				}
@@ -411,7 +435,7 @@ func rejectReservedFilterConfigKeys(entry *proxyv1alpha1.PraxisFilterEntry, conf
 		entry.Name, strings.Join(reserved, ", "))
 }
 
-func renderFilterEntry(ctx context.Context, reader client.Reader, entry *proxyv1alpha1.PraxisFilterEntry, namespace string, policyDocuments map[string]string) (map[string]any, error) {
+func renderFilterEntry(ctx context.Context, reader client.Reader, entry *proxyv1alpha1.PraxisFilterEntry, namespace string, rendered *renderedConfig) (map[string]any, error) {
 	filter := map[string]any{"name": entry.Name}
 
 	switch {
@@ -436,7 +460,11 @@ func renderFilterEntry(ctx context.Context, reader client.Reader, entry *proxyv1
 		filter["filter"] = policyFilterType
 		filter["config_path"] = path
 		applyPolicyFilterConfig(filter, policy.Spec.Filter)
-		policyDocuments[path] = policy.Spec.Document
+		rendered.PolicyDocuments[path] = policy.Spec.Document
+		rendered.RenderedPolicies[types.NamespacedName{
+			Namespace: refNamespace(entry.Ref, namespace),
+			Name:      entry.Ref.Name,
+		}] = renderedPolicy{Generation: policy.Generation, UID: policy.UID}
 	default:
 		return nil, fmt.Errorf("unsupported filter: neither inline nor policy reference")
 	}

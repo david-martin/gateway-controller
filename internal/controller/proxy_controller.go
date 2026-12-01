@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"slices"
@@ -15,11 +16,16 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	proxyv1alpha1 "github.com/praxis-proxy/gateway-controller/api/proxy/v1alpha1"
 )
@@ -54,6 +60,7 @@ type ProxyReconciler struct {
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=praxis.io,resources=policies,verbs=get;list;watch
+// +kubebuilder:rbac:groups=praxis.io,resources=policies/status,verbs=get;update;patch
 
 func (r *ProxyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
@@ -202,7 +209,142 @@ func (r *ProxyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		return ctrl.Result{}, err
 	}
 
+	// ProgrammedBy bookkeeping follows the proxy's own status: the
+	// publication it records is already persisted, so a failure here
+	// only delays the policy status update until the retry.
+	if err := r.reconcilePolicyProgrammedBy(ctx, &proxy, rendered.RenderedPolicies); err != nil {
+		return ctrl.Result{}, fmt.Errorf("reconcile policy programmedBy: %w", err)
+	}
+
 	return ctrl.Result{}, nil
+}
+
+// reconcilePolicyProgrammedBy records this proxy on the status of the
+// policies its published configuration renders: each policy the render
+// resolved gains the "{namespace}/{name}" of the proxy in ProgrammedBy
+// and a Programmed=True condition reporting the generation the render
+// consumed. Policies that still list this proxy in ProgrammedBy but
+// are no longer referenced lose the entry, and a policy whose
+// ProgrammedBy becomes empty reports Programmed=False with reason
+// NotRendered.
+func (r *ProxyReconciler) reconcilePolicyProgrammedBy(ctx context.Context, proxy *proxyv1alpha1.Proxy, renderedPolicies map[types.NamespacedName]renderedPolicy) error {
+	proxyKey := client.ObjectKeyFromObject(proxy).String()
+
+	referencedSet := make(map[types.NamespacedName]bool, len(renderedPolicies))
+	for nn := range renderedPolicies {
+		referencedSet[nn] = true
+	}
+
+	// The index finds every policy that still records this proxy,
+	// including ones in other namespaces the spec used to reference.
+	var tracked proxyv1alpha1.PolicyList
+	if err := r.List(ctx, &tracked, client.MatchingFields{IndexProgrammedBy: proxyKey}); err != nil {
+		return fmt.Errorf("list policies tracking proxy: %w", err)
+	}
+
+	// Each policy's bookkeeping is an independent write; a failure on
+	// one must not block the others. The errors are combined so the
+	// reconcile still retries the failures.
+	var errs []error
+	for nn, state := range renderedPolicies {
+		if err := r.recordProxyOnPolicy(ctx, nn, proxyKey, state); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	for i := range tracked.Items {
+		policy := &tracked.Items[i]
+		if referencedSet[types.NamespacedName{Namespace: policy.Namespace, Name: policy.Name}] {
+			continue
+		}
+		if err := r.removeProxyFromPolicy(ctx, policy, proxyKey); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// recordProxyOnPolicy adds the proxy key to the policy's ProgrammedBy
+// and sets its Programmed condition, unless the status already reports
+// the generation the render consumed. A policy missing from the
+// cluster was deleted after rendering resolved it, so there is nothing
+// to record.
+func (r *ProxyReconciler) recordProxyOnPolicy(ctx context.Context, nn types.NamespacedName, proxyKey string, rendered renderedPolicy) error {
+	policy := &proxyv1alpha1.Policy{}
+	if err := r.Get(ctx, nn, policy); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("get policy %s: %w", nn, err)
+	}
+
+	// A UID differing from the rendered one means the policy was
+	// deleted and recreated between the render and this write —
+	// including a recreation at the same generation number, which a
+	// generation comparison cannot see. The rendered document belongs
+	// to the previous incarnation, and no generation of the current
+	// object is rendered, so fail and let the reconcile rerun the
+	// render against the new object. A matching UID with a newer
+	// generation is an ordinary edit: the rendered generation is
+	// still the honest claim.
+	if policy.UID != rendered.UID {
+		return fmt.Errorf("policy %s was replaced during the reconcile: rendered uid %q, current uid %q",
+			nn, rendered.UID, policy.UID)
+	}
+
+	tracked := slices.Contains(policy.Status.ProgrammedBy, proxyKey)
+	cond := apimeta.FindStatusCondition(policy.Status.Conditions, proxyv1alpha1.ConditionTypeProgrammed)
+	if tracked && cond != nil && cond.Status == metav1.ConditionTrue &&
+		cond.ObservedGeneration == rendered.Generation {
+		return nil
+	}
+
+	patch := client.MergeFromWithOptions(policy.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	if !tracked {
+		policy.Status.ProgrammedBy = append(policy.Status.ProgrammedBy, proxyKey)
+		slices.Sort(policy.Status.ProgrammedBy)
+	}
+	// The condition reports the generation the render consumed — the
+	// generation whose document the published configuration contains —
+	// never the policy's current generation: the render and this write
+	// read the cache at different times, and a policy edit in between
+	// must not make status claim an unrendered generation.
+	setCondition(&policy.Status.Conditions, proxyv1alpha1.ConditionTypeProgrammed,
+		metav1.ConditionTrue, "Rendered",
+		"Policy is rendered into published proxy configurations", rendered.Generation)
+	if err := r.Status().Patch(ctx, policy, patch); err != nil {
+		// The Get read the cache, so the policy can be deleted before
+		// the patch lands; a missing policy has nothing to record on.
+		return client.IgnoreNotFound(fmt.Errorf("patch policy %s status: %w", nn, err))
+	}
+	return nil
+}
+
+// removeProxyFromPolicy drops the proxy key from the policy's
+// ProgrammedBy; a policy left with no proxies reports Programmed=False
+// with reason NotRendered.
+func (r *ProxyReconciler) removeProxyFromPolicy(ctx context.Context, policy *proxyv1alpha1.Policy, proxyKey string) error {
+	remaining := slices.DeleteFunc(slices.Clone(policy.Status.ProgrammedBy),
+		func(entry string) bool { return entry == proxyKey })
+	if len(remaining) == len(policy.Status.ProgrammedBy) {
+		return nil
+	}
+
+	patch := client.MergeFromWithOptions(policy.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	policy.Status.ProgrammedBy = remaining
+	if len(remaining) == 0 {
+		setCondition(&policy.Status.Conditions, proxyv1alpha1.ConditionTypeProgrammed,
+			metav1.ConditionFalse, "NotRendered",
+			"Policy is not rendered into any published proxy configuration", policy.Generation)
+	}
+	if err := r.Status().Patch(ctx, policy, patch); err != nil {
+		// The tracked list read the cache, so the policy can be gone
+		// by the time this patch lands; a missing policy has nothing
+		// left to untrack. Ignoring the NotFound avoids requeueing the
+		// proxy until the cache drops the deleted policy.
+		return client.IgnoreNotFound(fmt.Errorf("patch policy %s status: %w",
+			types.NamespacedName{Namespace: policy.Namespace, Name: policy.Name}, err))
+	}
+	return nil
 }
 
 // resolveReferences reports the spec references that do not resolve
@@ -829,5 +971,128 @@ func (r *ProxyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.ConfigMap{}).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
+		Watches(&proxyv1alpha1.Policy{}, &handler.Funcs{
+			CreateFunc: r.enqueuePolicyCreateProxies,
+			UpdateFunc: r.enqueuePolicyUpdateProxies,
+		}).
 		Complete(r)
+}
+
+// enqueuePolicyCreateProxies maps a Policy create event to the
+// proxies referencing the policy. A deleted and recreated policy is
+// replaced, not updated: the replacement is announced only by a
+// create event, so referencing proxies must be enqueued to render
+// the new incarnation's document and record its UID. The same
+// mapping picks up proxies referencing a policy that did not exist
+// when they last rendered.
+func (r *ProxyReconciler) enqueuePolicyCreateProxies(ctx context.Context, e event.CreateEvent, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	policy, ok := e.Object.(*proxyv1alpha1.Policy)
+	if !ok {
+		return
+	}
+	for _, req := range r.referencingProxies(ctx, policy) {
+		queue.Add(req)
+	}
+}
+
+// enqueuePolicyUpdateProxies maps a Policy update event to the proxies
+// that must reconcile because of it. Delete events are not mapped: a
+// deleted policy's tracking entries are gone with it, and a
+// replacement is announced by a create event, which is mapped
+// separately.
+func (r *ProxyReconciler) enqueuePolicyUpdateProxies(ctx context.Context, e event.UpdateEvent, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	oldPolicy, oldOK := e.ObjectOld.(*proxyv1alpha1.Policy)
+	newPolicy, newOK := e.ObjectNew.(*proxyv1alpha1.Policy)
+	if !oldOK || !newOK {
+		return
+	}
+	for _, req := range r.mapPolicyUpdateToProxies(ctx, oldPolicy, newPolicy) {
+		queue.Add(req)
+	}
+}
+
+// mapPolicyUpdateToProxies returns the proxies to reconcile for a
+// policy update:
+//
+//   - A spec change (generation bump) enqueues every proxy that
+//     currently references the policy, so their renders pick up the
+//     new document.
+//   - A ProgrammedBy membership change enqueues only the proxies whose
+//     membership changed. The bookkeeping lists tracked policies
+//     through the cache, so a tracking write can land after the
+//     reconciling proxy has already missed it; the delayed observation
+//     of that write re-enqueues the proxy to clean up after itself.
+//   - Unrelated status changes enqueue nothing.
+//
+// One informer update can combine a spec change with a membership
+// change, so the branches are evaluated independently. A proxy can
+// land in both sets; the workqueue deduplicates identical requests.
+func (r *ProxyReconciler) mapPolicyUpdateToProxies(ctx context.Context, oldPolicy, newPolicy *proxyv1alpha1.Policy) []reconcile.Request {
+	var requests []reconcile.Request
+	if newPolicy.Generation != oldPolicy.Generation {
+		requests = append(requests, r.referencingProxies(ctx, newPolicy)...)
+	}
+	for _, key := range programmedByDifference(oldPolicy.Status.ProgrammedBy, newPolicy.Status.ProgrammedBy) {
+		if nn, ok := parseProxyKey(key); ok {
+			requests = append(requests, reconcile.Request{NamespacedName: nn})
+		}
+	}
+	return requests
+}
+
+// referencingProxies returns a request for every proxy whose filter
+// chains currently reference the policy.
+func (r *ProxyReconciler) referencingProxies(ctx context.Context, policy *proxyv1alpha1.Policy) []reconcile.Request {
+	policyKey := client.ObjectKeyFromObject(policy).String()
+	var proxies proxyv1alpha1.ProxyList
+	if err := r.List(ctx, &proxies, client.MatchingFields{IndexPolicyRef: policyKey}); err != nil {
+		log.FromContext(ctx).Error(err, "list proxies referencing policy", "policy", policyKey)
+		return nil
+	}
+	requests := make([]reconcile.Request, 0, len(proxies.Items))
+	for i := range proxies.Items {
+		requests = append(requests, reconcile.Request{
+			NamespacedName: types.NamespacedName{
+				Namespace: proxies.Items[i].Namespace,
+				Name:      proxies.Items[i].Name,
+			},
+		})
+	}
+	return requests
+}
+
+// programmedByDifference returns the entries whose membership differs
+// between two ProgrammedBy lists.
+func programmedByDifference(oldEntries, newEntries []string) []string {
+	inOld := make(map[string]bool, len(oldEntries))
+	for _, entry := range oldEntries {
+		inOld[entry] = true
+	}
+	inNew := make(map[string]bool, len(newEntries))
+	for _, entry := range newEntries {
+		inNew[entry] = true
+	}
+	var diff []string
+	for _, entry := range oldEntries {
+		if !inNew[entry] {
+			diff = append(diff, entry)
+		}
+	}
+	for _, entry := range newEntries {
+		if !inOld[entry] {
+			diff = append(diff, entry)
+		}
+	}
+	return diff
+}
+
+// parseProxyKey splits a "{namespace}/{name}" ProgrammedBy entry.
+// Status is user-writable, so malformed entries are skipped rather
+// than enqueued.
+func parseProxyKey(key string) (types.NamespacedName, bool) {
+	namespace, name, found := strings.Cut(key, "/")
+	if !found || namespace == "" || name == "" || strings.Contains(name, "/") {
+		return types.NamespacedName{}, false
+	}
+	return types.NamespacedName{Namespace: namespace, Name: name}, true
 }

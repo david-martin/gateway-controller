@@ -36,6 +36,19 @@ func proxyTestScheme(t *testing.T) *runtime.Scheme {
 	return scheme
 }
 
+// proxyTestClientBuilder returns a fake client builder carrying the
+// field indexes and status subresources the proxy reconcile path
+// exercises, so tests that run a full Reconcile see the same
+// semantics as the manager: without the Policy status subresource,
+// the fake client silently applies status patches to the whole
+// object, hiding writes that would touch spec through status.
+func proxyTestClientBuilder(scheme *runtime.Scheme) *fake.ClientBuilder {
+	return fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithIndex(&proxyv1alpha1.Policy{}, IndexProgrammedBy, extractProgrammedBy).
+		WithStatusSubresource(&proxyv1alpha1.Policy{})
+}
+
 func guardTestProxy() *proxyv1alpha1.Proxy {
 	return &proxyv1alpha1.Proxy{
 		ObjectMeta: metav1.ObjectMeta{
@@ -270,8 +283,7 @@ func TestReconcileResources_RefuseUnownedObjects(t *testing.T) {
 			// Seed a per-subtest copy: the fake client assigns resource
 			// versions to seeded objects during Build, and subtests run
 			// in parallel.
-			cl := fake.NewClientBuilder().
-				WithScheme(scheme).
+			cl := proxyTestClientBuilder(scheme).
 				WithObjects(proxy.DeepCopy(), tt.existing).
 				Build()
 			r := &ProxyReconciler{Client: cl, Scheme: scheme}
@@ -414,7 +426,7 @@ func TestReconcileResources_MutateOwnedAndCreateObjects(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(proxy.DeepCopy())
+			builder := proxyTestClientBuilder(scheme).WithObjects(proxy.DeepCopy())
 			if tt.existing != nil {
 				builder = builder.WithObjects(tt.existing)
 			}
@@ -475,7 +487,7 @@ func TestReconcileProxy_RenderErrorBoundsConditionMessage(t *testing.T) {
 		Raw: []byte(`{"filter":"evil"}`),
 	}
 
-	cl := fake.NewClientBuilder().WithScheme(scheme).
+	cl := proxyTestClientBuilder(scheme).
 		WithStatusSubresource(&proxyv1alpha1.Proxy{}).
 		WithObjects(proxy).Build()
 	r := &ProxyReconciler{Client: cl, Scheme: scheme}
@@ -547,7 +559,7 @@ func TestReconcileProxy_PublishedRevisionRecordsCompletedWrites(t *testing.T) {
 			proxy := guardTestProxy()
 			proxy.Status.PublishedRevision = "published-earlier"
 
-			cl := fake.NewClientBuilder().WithScheme(scheme).
+			cl := proxyTestClientBuilder(scheme).
 				WithStatusSubresource(&proxyv1alpha1.Proxy{}).
 				WithObjects(proxy, tc.unowned).Build()
 			r := &ProxyReconciler{Client: cl, Scheme: scheme}
@@ -594,7 +606,7 @@ func TestReconcileProxy_UnresolvedReferences(t *testing.T) {
 		CertificateRef: proxyv1alpha1.PraxisLocalReference{Name: "gw-cert"},
 	}
 
-	cl := fake.NewClientBuilder().WithScheme(scheme).
+	cl := proxyTestClientBuilder(scheme).
 		WithStatusSubresource(&proxyv1alpha1.Proxy{}).
 		WithObjects(proxy).Build()
 	r := &ProxyReconciler{Client: cl, Scheme: scheme}
@@ -673,7 +685,7 @@ func TestReconcileProxy_UnresolvedReferencesBoundsMessage(t *testing.T) {
 		SecretRef: proxyv1alpha1.PraxisSecretKeyRef{Name: "missing", Key: "api_key"},
 	}}
 
-	cl := fake.NewClientBuilder().WithScheme(scheme).
+	cl := proxyTestClientBuilder(scheme).
 		WithStatusSubresource(&proxyv1alpha1.Proxy{}).
 		WithObjects(proxy).Build()
 	r := &ProxyReconciler{Client: cl, Scheme: scheme}
@@ -819,7 +831,7 @@ func TestResolveReferences(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			cl := fake.NewClientBuilder().WithScheme(scheme).
+			cl := proxyTestClientBuilder(scheme).
 				WithObjects(tc.objects...).Build()
 			r := &ProxyReconciler{Client: cl, Scheme: scheme}
 
@@ -1008,7 +1020,7 @@ func TestReconcileConfigMap_LiveUpdates(t *testing.T) {
 	t.Parallel()
 	proxy := guardTestProxy()
 	scheme := proxyTestScheme(t)
-	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(proxy).Build()
+	cl := proxyTestClientBuilder(scheme).WithObjects(proxy).Build()
 	r := &ProxyReconciler{Client: cl, Scheme: scheme}
 	ctx := context.Background()
 	for _, config := range []string{"config-v1", "config-v2", "config-v2"} {
@@ -1063,7 +1075,7 @@ func TestReconcileProxy_ChildNamingAndSelectors(t *testing.T) {
 	ctx := context.Background()
 	scheme := proxyTestScheme(t)
 	proxy := guardTestProxy()
-	cl := fake.NewClientBuilder().WithScheme(scheme).
+	cl := proxyTestClientBuilder(scheme).
 		WithStatusSubresource(&proxyv1alpha1.Proxy{}).
 		WithObjects(proxy).Build()
 	r := &ProxyReconciler{Client: cl, Scheme: scheme}
