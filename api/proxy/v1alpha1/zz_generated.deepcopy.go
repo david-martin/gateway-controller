@@ -415,6 +415,11 @@ func (in *PraxisInsecureOptions) DeepCopyInto(out *PraxisInsecureOptions) {
 		*out = new(bool)
 		**out = **in
 	}
+	if in.AllowPrivateUpstreams != nil {
+		in, out := &in.AllowPrivateUpstreams, &out.AllowPrivateUpstreams
+		*out = new(bool)
+		**out = **in
+	}
 	if in.AllowUnboundedBody != nil {
 		in, out := &in.AllowUnboundedBody, &out.AllowUnboundedBody
 		*out = new(bool)
