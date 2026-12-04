@@ -1,9 +1,9 @@
-package controller
+package praxis
 
 import (
 	"testing"
 
-	proxyv1alpha1 "github.com/praxis-proxy/gateway-controller/api/proxy/v1alpha1"
+	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
 )
 
 func TestComputeRevision(t *testing.T) {
@@ -64,7 +64,7 @@ func TestIsPolicyRef(t *testing.T) {
 
 	tests := []struct {
 		name string
-		ref  *proxyv1alpha1.PraxisFilterReference
+		ref  *praxisv1alpha1.FilterReference
 		want bool
 	}{
 		{
@@ -74,26 +74,26 @@ func TestIsPolicyRef(t *testing.T) {
 		},
 		{
 			name: "correct group and kind returns true",
-			ref: &proxyv1alpha1.PraxisFilterReference{
-				Group: proxyv1alpha1.PraxisGroup,
-				Kind:  proxyv1alpha1.PolicyKind,
+			ref: &praxisv1alpha1.FilterReference{
+				Group: praxisv1alpha1.Group,
+				Kind:  praxisv1alpha1.PolicyKind,
 				Name:  "test",
 			},
 			want: true,
 		},
 		{
 			name: "wrong group returns false",
-			ref: &proxyv1alpha1.PraxisFilterReference{
+			ref: &praxisv1alpha1.FilterReference{
 				Group: "wrong.io",
-				Kind:  proxyv1alpha1.PolicyKind,
+				Kind:  praxisv1alpha1.PolicyKind,
 				Name:  "test",
 			},
 			want: false,
 		},
 		{
 			name: "wrong kind returns false",
-			ref: &proxyv1alpha1.PraxisFilterReference{
-				Group: proxyv1alpha1.PraxisGroup,
+			ref: &praxisv1alpha1.FilterReference{
+				Group: praxisv1alpha1.Group,
 				Kind:  "Filter",
 				Name:  "test",
 			},
@@ -116,13 +116,13 @@ func TestRefNamespace(t *testing.T) {
 
 	tests := []struct {
 		name      string
-		ref       *proxyv1alpha1.PraxisFilterReference
+		ref       *praxisv1alpha1.FilterReference
 		defaultNS string
 		want      string
 	}{
 		{
 			name: "explicit namespace is returned",
-			ref: &proxyv1alpha1.PraxisFilterReference{
+			ref: &praxisv1alpha1.FilterReference{
 				Namespace: "custom-ns",
 			},
 			defaultNS: "default",
@@ -130,7 +130,7 @@ func TestRefNamespace(t *testing.T) {
 		},
 		{
 			name:      "empty namespace falls back to default",
-			ref:       &proxyv1alpha1.PraxisFilterReference{},
+			ref:       &praxisv1alpha1.FilterReference{},
 			defaultNS: "default",
 			want:      "default",
 		},
