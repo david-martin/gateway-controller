@@ -129,8 +129,20 @@ type sourceProjection struct {
 	Kind        sourceKind
 	Namespace   string
 	Source      string
-	Keys        []string // selected keys, sorted and de-duped; nil => whole source
+	Keys        []string // selected keys to mount, sorted and de-duped; nil => whole source
 	WholeSource bool
+	// RequiredKeys is the union of keys any reference explicitly requested
+	// for this source, sorted and de-duped. It is tracked independently of
+	// WholeSource — a whole-source projection still carries the keys a
+	// sibling keyed reference named — so reference resolution can verify a
+	// required key is present even when the entire source is mounted. For a
+	// keyed (non-whole-source) projection it equals Keys.
+	RequiredKeys []string
+	// Path is the source's mount directory under the chain files root,
+	// <filterChainsRoot>/<chain>/files/<ns>/<source>. It is validated once
+	// during planning (see planProjections) so callers that build volumes
+	// from the projection never re-derive or re-validate it.
+	Path string
 }
 
 // planProjections merges a chain's file references into one projection per
@@ -189,19 +201,91 @@ func planProjections(chain, namespace string, refs []praxisv1alpha1.FileReferenc
 			proj.Keys = nil
 			continue
 		}
+		// Record the explicitly requested key for validation regardless of
+		// whether the source is (or later becomes) whole-source; only the
+		// mount selection in Keys is suppressed when the whole source
+		// mounts.
+		proj.RequiredKeys = append(proj.RequiredKeys, *sourceRef.Key)
 		if !proj.WholeSource {
 			proj.Keys = append(proj.Keys, *sourceRef.Key)
 		}
 	}
 
-	for i := range projections {
-		if projections[i].WholeSource {
-			continue
+	for idx := range projections {
+		if !projections[idx].WholeSource {
+			projections[idx].Keys = dedupeSorted(projections[idx].Keys)
 		}
-		projections[i].Keys = dedupeSorted(projections[i].Keys)
+		projections[idx].RequiredKeys = dedupeSorted(projections[idx].RequiredKeys)
+		// Validate and record the mount directory for every projected
+		// source, including one declared but not yet referenced by any
+		// config URI, so an unsafe source name is rejected at planning
+		// rather than when a volume is built.
+		mountDir, err := filePath(chain, namespace, projections[idx].Source, nil)
+		if err != nil {
+			return nil, err
+		}
+		projections[idx].Path = mountDir
 	}
 
 	return projections, nil
+}
+
+// mountLayoutKey derives a stable identifier for the set of pod-local
+// paths a proxy's file projections mount, so a change that moves which
+// files land under the filter-chains root can be told apart from one
+// that does not. The config ConfigMap name is suffixed with this key:
+// a mount-changing edit therefore publishes a fresh ConfigMap (and the
+// Deployment rolls to pick it up), while an edit that leaves the mount
+// layout untouched keeps publishing the same name, which Praxis
+// hot-reloads in place.
+//
+// TLS mounts are deliberately excluded from the key: they already force
+// a rollout through Listeners in computeStartupRevision, so keying on
+// them here would rename every existing TLS proxy's ConfigMap on
+// upgrade for no behavioral gain.
+//
+// An empty projection list returns the empty key, so a proxy with no
+// file references — every proxy predating this feature — keeps
+// publishing the historical, unsuffixed ConfigMap name with zero churn.
+// The projections are sorted by (Chain, Kind, Namespace, Source) before
+// hashing, so reordering filter chains in the spec — which does not
+// change the mount layout — does not change the key and does not
+// trigger a spurious rollout. Keys within each projection are already
+// sorted by planProjections.
+func mountLayoutKey(projections []sourceProjection) (string, error) {
+	if len(projections) == 0 {
+		return "", nil
+	}
+	sorted := slices.Clone(projections)
+	slices.SortFunc(sorted, compareProjections)
+	return computeRevision(sorted)
+}
+
+// compareProjections orders projections by (Chain, Kind, Namespace, Source):
+// the identity that fixes a projection's pod-local mount path, and all that
+// distinguishes one projection from another (planProjections rejects a
+// same-name Secret/ConfigMap collision under one chain root).
+func compareProjections(left, right sourceProjection) int {
+	if c := strings.Compare(left.Chain, right.Chain); c != 0 {
+		return c
+	}
+	if c := strings.Compare(string(left.Kind), string(right.Kind)); c != 0 {
+		return c
+	}
+	if c := strings.Compare(left.Namespace, right.Namespace); c != 0 {
+		return c
+	}
+	return strings.Compare(left.Source, right.Source)
+}
+
+// sortProjections canonicalises a projection slice in place by
+// (Chain, Kind, Namespace, Source), so callers that render the pod's volumes
+// and mounts from it produce a stable ordering regardless of the order
+// references were declared in. Without it, reversing two file declarations —
+// which leaves the mount layout (and mountLayoutKey) identical — would reorder
+// the pod template's volumes and roll the Deployment for no behavioural change.
+func sortProjections(projections []sourceProjection) {
+	slices.SortFunc(projections, compareProjections)
 }
 
 // dedupeSorted returns a sorted copy of keys with duplicates removed.

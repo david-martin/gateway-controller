@@ -1,6 +1,7 @@
 package praxis
 
 import (
+	"slices"
 	"testing"
 
 	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
@@ -281,8 +282,16 @@ func TestPlanProjections(t *testing.T) {
 		if proj.WholeSource {
 			t.Errorf("expected WholeSource=false, got true")
 		}
-		if want := []string{"a", "b"}; !equalStrSlices(proj.Keys, want) {
+		if want := "/var/run/praxis/filter-chains/inference/files/grid-demo/creds"; proj.Path != want {
+			t.Errorf("Path = %q, want %q", proj.Path, want)
+		}
+		if want := []string{"a", "b"}; !slices.Equal(proj.Keys, want) {
 			t.Errorf("Keys = %v, want %v", proj.Keys, want)
+		}
+		// A keyed (non-whole-source) projection carries the same keys in
+		// RequiredKeys, since every selected key is also required present.
+		if want := []string{"a", "b"}; !slices.Equal(proj.RequiredKeys, want) {
+			t.Errorf("RequiredKeys = %v, want %v", proj.RequiredKeys, want)
 		}
 	})
 
@@ -313,6 +322,11 @@ func TestPlanProjections(t *testing.T) {
 		}
 		if proj.Keys != nil {
 			t.Errorf("expected Keys=nil for whole source, got %v", proj.Keys)
+		}
+		// The keyed sibling's key survives in RequiredKeys even though the
+		// whole source is mounted, so resolution still validates it.
+		if want := []string{"a"}; !slices.Equal(proj.RequiredKeys, want) {
+			t.Errorf("RequiredKeys = %v, want %v", proj.RequiredKeys, want)
 		}
 	})
 
@@ -365,14 +379,119 @@ func TestPlanProjections(t *testing.T) {
 	})
 }
 
-func equalStrSlices(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
+func TestMountLayoutKey(t *testing.T) {
+	t.Parallel()
+
+	t.Run("no projections yields the empty key", func(t *testing.T) {
+		t.Parallel()
+
+		got, err := mountLayoutKey(nil)
+		if err != nil {
+			t.Fatalf("mountLayoutKey() unexpected error: %v", err)
 		}
-	}
-	return true
+		if got != "" {
+			t.Errorf("mountLayoutKey() = %q, want empty", got)
+		}
+	})
+
+	t.Run("order independent: reordering chains does not change the key", func(t *testing.T) {
+		t.Parallel()
+
+		projsA := []sourceProjection{
+			{Chain: "ingress", Kind: sourceKindSecret, Namespace: "default", Source: "creds"},
+			{Chain: "egress", Kind: sourceKindConfigMap, Namespace: "default", Source: "shared"},
+		}
+		projsB := []sourceProjection{
+			{Chain: "egress", Kind: sourceKindConfigMap, Namespace: "default", Source: "shared"},
+			{Chain: "ingress", Kind: sourceKindSecret, Namespace: "default", Source: "creds"},
+		}
+
+		keyA, err := mountLayoutKey(projsA)
+		if err != nil {
+			t.Fatalf("mountLayoutKey(a) unexpected error: %v", err)
+		}
+		keyB, err := mountLayoutKey(projsB)
+		if err != nil {
+			t.Fatalf("mountLayoutKey(b) unexpected error: %v", err)
+		}
+		if keyA == "" || keyA != keyB {
+			t.Errorf("mountLayoutKey() = %q and %q, want equal non-empty keys", keyA, keyB)
+		}
+	})
+
+	t.Run("a different source set yields a different key", func(t *testing.T) {
+		t.Parallel()
+
+		projsA := []sourceProjection{
+			{Chain: "ingress", Kind: sourceKindSecret, Namespace: "default", Source: "creds"},
+		}
+		projsB := []sourceProjection{
+			{Chain: "ingress", Kind: sourceKindSecret, Namespace: "default", Source: "other-creds"},
+		}
+
+		keyA, err := mountLayoutKey(projsA)
+		if err != nil {
+			t.Fatalf("mountLayoutKey(a) unexpected error: %v", err)
+		}
+		keyB, err := mountLayoutKey(projsB)
+		if err != nil {
+			t.Fatalf("mountLayoutKey(b) unexpected error: %v", err)
+		}
+		if keyA == keyB {
+			t.Errorf("mountLayoutKey() = %q for both, want distinct keys for distinct sources", keyA)
+		}
+	})
+
+	// The key must depend on the selected keys, not only the source: two
+	// projections for the same source selecting different keys mount a
+	// different set of files and so must key differently (PR #137 item A —
+	// guards against the hash dropping Keys).
+	t.Run("different selected keys for the same source yield a different key", func(t *testing.T) {
+		t.Parallel()
+
+		projsA := []sourceProjection{
+			{Chain: "ingress", Kind: sourceKindSecret, Namespace: "default", Source: "creds", Keys: []string{"token"}},
+		}
+		projsB := []sourceProjection{
+			{Chain: "ingress", Kind: sourceKindSecret, Namespace: "default", Source: "creds", Keys: []string{"secret"}},
+		}
+
+		keyA, err := mountLayoutKey(projsA)
+		if err != nil {
+			t.Fatalf("mountLayoutKey(a) unexpected error: %v", err)
+		}
+		keyB, err := mountLayoutKey(projsB)
+		if err != nil {
+			t.Fatalf("mountLayoutKey(b) unexpected error: %v", err)
+		}
+		if keyA == keyB {
+			t.Errorf("mountLayoutKey() = %q for both, want distinct keys when Keys differ", keyA)
+		}
+	})
+
+	// Whole-source and keyed projections of the same source mount different
+	// file sets (every key vs a selected subset), so WholeSource must change
+	// the key too.
+	t.Run("whole-source and keyed projections of one source yield different keys", func(t *testing.T) {
+		t.Parallel()
+
+		keyed := []sourceProjection{
+			{Chain: "ingress", Kind: sourceKindSecret, Namespace: "default", Source: "creds", Keys: []string{"token"}},
+		}
+		whole := []sourceProjection{
+			{Chain: "ingress", Kind: sourceKindSecret, Namespace: "default", Source: "creds", WholeSource: true},
+		}
+
+		keyedKey, err := mountLayoutKey(keyed)
+		if err != nil {
+			t.Fatalf("mountLayoutKey(keyed) unexpected error: %v", err)
+		}
+		wholeKey, err := mountLayoutKey(whole)
+		if err != nil {
+			t.Fatalf("mountLayoutKey(whole) unexpected error: %v", err)
+		}
+		if keyedKey == wholeKey {
+			t.Errorf("mountLayoutKey() = %q for both, want distinct keys for keyed vs whole-source", keyedKey)
+		}
+	})
 }
