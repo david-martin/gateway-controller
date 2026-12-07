@@ -2,6 +2,11 @@
 
 Status: Draft.
 
+Implementation scope: M1 supports same-namespace file sources. A cross-namespace
+Policy without `spec.files` is supported; one declaring files reports
+`ResolvedRefs=False`. Cross-namespace source copies described below are proposed
+for M2. The mounted document paths below reflect the M1 implementation.
+
 Related work: [Core filter file dependencies #93](https://github.com/praxis-proxy/gateway-controller/issues/93).
 
 ## Overview
@@ -114,8 +119,9 @@ trailing slashes, query strings and fragments are errors.
 Construct paths from the validated chain name and original source identity.
 Source object names and keys retain their Kubernetes constraints. Before
 publishing configuration, verify that generated paths remain beneath the
-consuming chain's intended `files` or `policies` directory. Reject an unsafe
-path rather than cleaning it into a different path.
+consuming chain's intended `files` directory or `/etc/praxis/policies` for
+generated Policy documents. Reject an unsafe path rather than cleaning it into a
+different path.
 
 The controller replaces complete string values in native filter configuration
 and the parsed `Policy.spec.document`. It does not interpolate references within
@@ -244,23 +250,97 @@ spec:
           strip: [X-API-Key]
 ```
 
-The controller parses the document and resolves references against that Policy's
-`spec.files`. In chain `inference`, the provider path becomes
+The controller parses and validates every document, but only modifies and
+re-emits YAML when an entire decoded string value is a file reference that
+needs replacement. If no values need replacement, it publishes the
+original document byte-for-byte, preserving comments, whitespace, quotes and
+document markers, even when `spec.files` declares unused sources. URI text in
+comments, mapping keys or embedded text does not trigger rewriting. Parsing
+is still required to recognise escaped URI values and reject malformed YAML,
+duplicate keys, additional documents and undeclared references.
+
+References resolve against that Policy's `spec.files`. In chain `inference`,
+the provider path becomes
 `/var/run/praxis/filter-chains/inference/files/security/consumer-keys/keys.yaml`.
 The source Secret is in `security`, even if the Proxy is in another namespace.
 
-The stored document retains its URIs. Each consuming chain gets a rendered copy
-with its own resolved paths. Repeated uses of the same Policy within a chain
-share that copy.
+The stored document retains its URIs. Resolve each Policy identity
+(namespace/name) once per render and reuse that snapshot for every consuming
+chain's document, filter options and file projections. Record the generation
+and UID from that same snapshot in `RenderedPolicies` for publication
+bookkeeping. A later render resolves the Policy again; snapshots are not shared
+between renders. Each consuming chain gets a rendered copy with its own
+resolved paths. Repeated uses of the same Policy within a chain share that copy.
 
-Generated Policy files use a separate directory:
+Generated Policy documents are whole-mounted read-only from one per-proxy
+ConfigMap at `/etc/praxis/policies`, without `items` or `subPath`. A Policy with
+files gets a document per consuming chain; a Policy without files shares one
+document across chains:
 
 ```text
-/var/run/praxis/filter-chains/<chain-name>/policies/<policy-namespace>/<policy-name>.yaml
+/etc/praxis/policies/<chain>_<namespace>_<policy-name>.yaml  # with files
+/etc/praxis/policies/<namespace>_<policy-name>.yaml          # without files
 ```
 
 For this example, the native policy filter's `config_path` is
-`/var/run/praxis/filter-chains/inference/policies/security/gateway-auth.yaml`.
+`/etc/praxis/policies/inference_security_gateway-auth.yaml`.
+Keys exceeding 253 bytes are shortened with a deterministic SHA-256 suffix;
+keys at or below that limit retain these names.
+
+The per-proxy Policy documents ConfigMap has an aggregate data limit of
+1,048,576 bytes (1 MiB), matching the
+[Kubernetes ConfigMap data limit](https://kubernetes.io/docs/concepts/configuration/configmap/#motivation).
+Count the UTF-8 bytes of every rendered document stored in it: shared document
+entries count once, while separate chain-specific entries each contribute their
+contents. The native configuration ConfigMap has its own independent 1 MiB
+data limit. Validate both outputs before creating or updating either ConfigMap.
+If either exceeds its limit, set Proxy `Programmed=False` with reason
+`ConfigMapSizeLimitExceeded` and a message identifying the output, byte count
+and limit. Retain the last published ConfigMaps, workload and published revision;
+a valid edit can resume publication. Sharding Policy documents across multiple
+ConfigMaps is deferred; mounted paths remain unchanged.
+
+Both generated ConfigMaps use the same mount-layout key:
+`<proxy>-config-<layoutKey>` and `<proxy>-policies-<layoutKey>`. The key includes
+file projections and the sorted generated Policy document paths, even for
+Policies without files. Document contents are excluded. With neither
+projections nor documents, the native config keeps its historical
+`<proxy>-config` name. Content-only edits keep the layout key and update the
+current ConfigMap in place. Adding, removing or renaming a document, or changing
+file projections, changes the key and rolls the Deployment. Previous ConfigMaps
+are retained unchanged until the rollout converges, then pruned if owned by the
+Proxy.
+
+For layouts with Policy documents, each file projection contributes `Chain`,
+`Kind`, `Namespace`, `Source`, `Keys`, `WholeSource` and `Path` to the key.
+`RequiredKeys` is validation-only and is excluded: changing which keys must
+exist in an already whole-mounted source does not change its mount identity.
+Missing required keys still prevent publication. Selected-key projections
+remain distinguished by `Keys`. File-only layouts retain their existing hash
+calculation for compatibility.
+
+The document set participates because native configuration and Policy documents
+arrive through separate volumes. Updating them in place could expose a new
+`config_path` before its document arrives, or remove a document while the old
+configuration still references it. A fresh ConfigMap pair preserves the old
+paths for existing Pods while new Pods start with the matching pair. Adopting
+document-set keying changes existing Policy-using Proxies' ConfigMap names and
+causes a rollout; file-only layout keys remain unchanged.
+
+#### Alternatives considered
+
+| Approach | Pros | Cons |
+| --- | --- | --- |
+| User supplies the literal mount location, such as `/var/run/praxis/filter-chains/<chain>/files/<namespace>/<source>/<key>` | Removes URI rewriting and its YAML re-emission risks. The controller can publish the document verbatim while still validating dependencies and mounting sources. | Exposes the mount layout as a public compatibility contract. Chain-specific paths tie a reusable Policy to a deployment layout. Users must keep document paths aligned with file declarations. A layout change requires updating affected user-authored Policies and inline filter configs, or retaining the old mount paths for compatibility. |
+| User supplies `praxis://files/<name>` or the chain-root form `praxis://files` | Keeps documents independent of physical mount locations. Named dependencies resolve against declared files, and a reusable Policy can resolve in each consuming chain. The controller can change mount locations without requiring users to rewrite document paths. Documents without reference values are published byte-for-byte after validation. | When reference values need replacement, the controller must rewrite and emit YAML while preserving unrelated meaning. This requires explicit handling and tests for scalar types, aliases, merge keys and document boundaries. Policies declaring files still need a document per consuming chain. |
+
+**Decision (2026-12-07):** retain `praxis://` references. Literal paths simplify
+the controller but move mount-layout coupling and compatibility obligations to
+users. Keep the rewrite contained in the Policy rendering module and enforce
+semantic preservation with regression and fuzz tests. YAML re-emission is
+limited to documents whose reference values need replacement; declaring files
+alone does not trigger it. Data-plane URI resolution is outside the current
+scope.
 
 ### Deliver sources across namespaces
 
@@ -324,10 +404,92 @@ type. Source-content changes alone do not trigger a rollout. Filters control
 when they reread files; applying an update may require a configuration reload
 or Pod restart.
 
-### File updates and removal
+### Mounts, file layout and file updates
 
-Content changes and mount changes follow different flows. These flows apply to
-both source types and to their managed copies.
+A running Proxy Pod receives every file as a read-only mount. Three kinds of
+content arrive, each in its own volume:
+
+- **Native configuration** — the rendered Praxis config.
+- **Rendered Policy documents** — one rendered copy per referenced Policy per
+  consuming chain when it declares files, with its `praxis://files` URIs resolved
+  to paths. Policies without files share a document across chains.
+- **File sources** — the referenced Secrets and ConfigMaps themselves, mounted
+  directly (a same-namespace source) or through a managed copy (a cross-namespace
+  Policy source).
+
+```mermaid
+flowchart LR
+    subgraph sources["Cluster objects"]
+        cfg["Native configuration"]
+        pol["Rendered Policy documents"]
+        src["Secret / ConfigMap sources"]
+    end
+
+    subgraph pod["Proxy Pod (read-only mounts)"]
+        m1["/etc/praxis/config"]
+        m2["/etc/praxis/policies"]
+        m3["/var/run/praxis/filter-chains/&lt;chain&gt;/files/..."]
+    end
+
+    cfg --> m1
+    pol --> m2
+    src --> m3
+
+    m2 -. "document path points at" .-> m3
+```
+
+A rendered Policy document does not contain the file; it contains the path to the
+file source mounted alongside it. The runtime reads the document, then follows
+that path to the mounted source.
+
+#### Mounted file layout
+
+Each filter chain has its own file root. Sources sit under it keyed by their
+original namespace and name, so two chains never share a layout:
+
+```text
+/etc/praxis/policies/
+├── <namespace>_<policy-name>.yaml          # Policy without files
+└── <chain>_<namespace>_<policy-name>.yaml  # Policy with files
+/var/run/praxis/filter-chains/<chain>/files/
+└── <namespace>/
+    └── <source-name>/
+        └── <key>
+```
+
+#### How updates are applied
+
+Two kinds of change follow two different flows. The distinction is whether the
+set of mounts changes — not whether the bytes change. Both flows apply to source
+Secrets and ConfigMaps and to their managed copies.
+
+```mermaid
+flowchart TD
+    start["A referenced source or configuration changes"] --> q{"Does the mount layout change?<br/>(a source added, removed, renamed,<br/>or different keys selected)"}
+
+    q -- "No: content only" --> c1["Same mounts, same paths"]
+    c1 --> c2["Source data or document text updated in place"]
+    c2 --> c3["Kubernetes refreshes the projected files on existing Pods"]
+    c3 --> c4["No rollout. The runtime applies the change<br/>on its next reload, if it rereads files"]
+
+    q -- "Yes: layout change" --> r1["New configuration revision prepared<br/>(previous revision left intact)"]
+    r1 --> r2["Pods rolled: new Pods mount the new layout,<br/>old Pods keep the old one until replaced"]
+    r2 --> r3["Each Pod's documents always match the mounts it has"]
+```
+
+**Content-only changes** — rotating a credential, or editing a Policy document
+that still fits its existing mounts — update in place with no rollout. Whether
+the change takes effect immediately depends on whether the filter rereads its
+files; the controller guarantees only that the updated content reaches the Pod.
+
+**Layout changes** — adding, removing or renaming a source, or selecting
+different keys, or adding/removing the policy-documents volume — produce a new
+configuration revision and a rollout. This keeps every Pod's documents
+consistent with the sources it actually mounts: a Pod is
+never handed a document that points at a file it has not been given.
+
+The six flows below cover these cases in detail, including failure, recovery and
+cleanup.
 
 #### 1. Create a Proxy
 
@@ -366,9 +528,9 @@ before changed contents take effect.
 3. Otherwise, update the current native configuration and rendered Policy files
    for Praxis to reload.
 
-Policy document edits use this flow when their file requirements fit the
-existing mounts. Mounted source data remain live while an invalid edit is
-pending.
+Policy document content edits use this flow when their file requirements fit
+the existing mounts and the set of generated document paths is unchanged.
+Mounted source data remain live while an invalid edit is pending.
 
 **Reason:** compatible edits can hot reload. An unresolved edit must not
 partially replace a working configuration.
@@ -377,8 +539,10 @@ partially replace a working configuration.
 
 Use this flow when the rendered volume or mount definitions change: adding a
 source, changing projected keys or paths, or switching between selected-key and
-whole-source projection. References already satisfied by existing mounts do not
-require it.
+whole-source projection. Also use it when generated Policy document paths are
+added, removed or renamed, even when the policy-documents volume is already
+mounted. Source references already satisfied by existing mounts do not require
+it unless they also change the generated document set.
 
 A configuration revision contains the generated native configuration and
 rendered Policy files for a mount layout.
@@ -467,7 +631,7 @@ and [Secret volume updates](https://kubernetes.io/docs/concepts/configuration/se
 ## Acceptance criteria
 
 Unit tests, envtest integration tests and e2e tests must collectively validate
-the six numbered scenarios in [File updates and removal](#file-updates-and-removal),
+the six numbered scenarios in [Mounts, file layout and file updates](#mounts-file-layout-and-file-updates),
 including their defined failure, recovery and cleanup behaviour. E2E tests must
 verify file consumption and the stated update and rollout behaviour in a running
 Proxy.
