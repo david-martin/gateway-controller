@@ -1,8 +1,15 @@
 # Worked example: Aggregate three MCP servers
 
-One `AIGateway` exposes tools from `old-things`, `new-things`, and `peruser-things` at `https://things.example.com:8443/mcpstuff`. Clients authenticate to the gateway with OIDC. The first two providers use broker discovery. The third uses explicit token passthrough for per-user discovery and tool calls. The `MCP` publications set the public tool names and determine which backend receives each call.
+One `AIGateway` exposes `old-things`, `new-things`, and `peruser-things` through
+one default `MCP` aggregate at `https://things.example.com:8443/mcpstuff`. A
+second `MCP`, selected by header at the same URL, exposes only `old-things`.
 
-This example is illustrative, not apply-ready. The [v1alpha1 design](api-v1alpha1.md#mcp) currently describes `/mcp`; `mcp.path` and the credential field shapes below show proposed configuration, not finalized API fields. The public path does not change the backends' `/mcp` endpoints.
+This example is illustrative, not apply-ready. It sets
+[`spec.mcp.path`](api-v1alpha1.md#capability-configuration) to `/mcpstuff`
+instead of `/mcp`. The header match and discovery credential field shapes are
+illustrative. Backend endpoints remain unchanged. Native policy attachment
+and the resolved backend attribute are open, so upstream delegation is
+described below rather than shown as runnable policy.
 
 ## Configuration
 
@@ -11,9 +18,9 @@ The `things` namespace must contain these Secrets:
 | Secret | Contents |
 | --- | --- |
 | `things-gateway-tls` | TLS certificate and key for `things.example.com`. |
-| `old-things-discovery` | `api-key`: key for background `tools/list` requests. |
+| `old-things-discovery` | `api-key`: key for shared discovery requests. |
 | `old-things-calls` | `api-key`: a different key for `tools/call` requests. |
-| `new-things-oauth` | `client-id` and `client-secret`: OAuth client credentials for background discovery. |
+| `new-things-oauth` | `client-id` and `client-secret`: OAuth client credentials for shared discovery. |
 | `new-things-exchange` | `client-secret`: OAuth client secret used by the gateway for tool-call token exchange. |
 
 ```yaml
@@ -44,11 +51,11 @@ spec:
       certificateRef: { name: things-gateway-tls }
   mcp:
     path: /mcpstuff
-  governance:
-    authentication:
-      - type: OIDC
-        issuerURL: https://sso.example.com/realms/things
-        audiences: [things-gateway]
+    governance:
+      authentication:
+        - type: OIDC
+          issuerURL: https://sso.example.com/realms/things
+          audiences: [things-gateway]
 ---
 apiVersion: aigateway.praxis.io/v1alpha1
 kind: MCPProvider
@@ -95,84 +102,91 @@ spec:
 apiVersion: aigateway.praxis.io/v1alpha1
 kind: MCP
 metadata:
-  name: old-things
+  name: things
   namespace: things
 spec:
   tenantRef: { name: things }
   providers:
     - providerRef: { name: old-things }
-  prefix: old_things_
-  governance:
-    authentication:
-      type: APIKey
-      header: X-Tool-Call-Key
-      secretRef: { name: old-things-calls, key: api-key }
----
-apiVersion: aigateway.praxis.io/v1alpha1
-kind: MCP
-metadata:
-  name: new-things
-  namespace: things
-spec:
-  tenantRef: { name: things }
-  providers:
+      prefix: old_things_
     - providerRef: { name: new-things }
-  prefix: new_things_
-  governance:
-    authentication:
-      type: RFC8693
-      tokenURL: https://sso.example.com/realms/things/protocol/openid-connect/token
-      clientID: things-gateway-exchange
-      clientSecretRef: { name: new-things-exchange, key: client-secret }
-      resource: https://new-things.example.com/mcp
+      prefix: new_things_
+    - providerRef: { name: peruser-things }
+      prefix: peruser_things_
 ---
 apiVersion: aigateway.praxis.io/v1alpha1
 kind: MCP
 metadata:
-  name: peruser-things
+  name: legacy
   namespace: things
 spec:
   tenantRef: { name: things }
+  virtualServer:
+    headerValue: things/legacy
   providers:
-    - providerRef: { name: peruser-things }
-  prefix: peruser_things_
-  governance:
-    authentication:
-      type: Passthrough
+    - providerRef: { name: old-things }
+      prefix: old_things_
 ```
 
-## Background discovery and client listing
+## Shared discovery and client listing
 
-1. For `old-things`, the broker reads `old-things-discovery` and sends `tools/list` with `X-Discovery-Key`. It does not use the tool-call key.
-2. For `new-things`, the broker reads the client ID and client secret from `new-things-oauth` and sends a client credentials request to the configured token URL. It sends `tools/list` with the resulting bearer token. The issuer sets the token lifetime; if it issues a long-lived token, the broker can reuse it and obtain a replacement before it expires. `peruser-things` has no background discovery request or credential.
-3. The broker keeps a separate catalog of original tool names for each broker-discovered provider. When a client sends `tools/list` to `/mcpstuff`, the gateway authenticates the caller and combines the published broker catalogs with the caller's `peruser-things` catalog. If all three servers return `search`, the three public names are `old_things_search`, `new_things_search`, and `peruser_things_search`. The broker does not receive the caller's token. Per-tool filtering of the aggregate list is still open.
+1. When shared discovery needs a fetch, Praxis requests `tools/list` from
+   `old-things` with `X-Discovery-Key` from `old-things-discovery`. It does not
+   send the tool-call key.
+2. For `new-things`, Praxis uses `new-things-oauth` to obtain a discovery token
+   from the configured OAuth endpoint. The issuer sets its lifetime. Praxis
+   uses this token for discovery, not for tool calls. `peruser-things` has no
+   shared discovery credential and makes no shared fetch.
+3. On `tools/list`, the gateway authenticates the caller. Praxis combines the
+   selected aggregate's shared tools with its per-user results and filters the
+   list through policy. If all three return `search`, their public names are
+   `old_things_search`, `new_things_search`, and `peruser_things_search`.
+
+With no virtual-server header the request selects `things`. With
+`X-Mcp-Virtualserver: things/legacy` it selects `legacy`, which inherits the
+gateway's OIDC configuration and only lists and routes `old-things` capabilities.
+An unknown header value fails without falling back. Both aggregates share the
+public URL and its unauthenticated OAuth metadata at
+`/.well-known/oauth-protected-resource/mcpstuff`.
+
+## Upstream credential rules
+
+Attach native delegation policy at the `MCP` aggregate. The default aggregate
+needs the three backend rules below; the `legacy` aggregate needs only the
+`old-things` rule. Match on the trusted resolved backend, not a client-supplied
+header. Whether PPE exposes that backend to CEL at each policy decision point,
+and the exact attribute to use, still needs verification. These are policy
+rules, not fields on `providers` entries.
 
 ## Tool calls to `old-things`
 
 1. The client sends `tools/call` for `old_things_search` to `/mcpstuff` with its OIDC bearer token. The gateway authenticates the client and applies any configured tool authorization.
-2. The gateway selects the `old-things` publication and sends `tools/call` for `search` to the backend. It injects `X-Tool-Call-Key` from `old-things-calls`. It sends neither the caller's OIDC token nor `X-Discovery-Key`.
+2. The gateway resolves `search` to `old-things`. Its rule injects `X-Tool-Call-Key` from `old-things-calls`. It sends neither the caller's OIDC token nor `X-Discovery-Key`.
 
 The call uses **credential substitution**, not per-user token exchange. Every authorized caller uses the same backend API key.
 
 ## Tool calls to `new-things`
 
 1. The client sends `tools/call` for `new_things_search` to the same gateway endpoint. The gateway authenticates the client with OIDC and applies any configured tool authorization.
-2. The gateway selects the `new-things` publication. After authorizing the call, it sends the caller's access token as the `subject_token` to the configured [RFC 8693 exchange endpoint](https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1), using the configured exchange client and requesting a token for `new-things`. The issuer must permit the gateway to exchange the token on behalf of the caller for that resource.
+2. After resolving and authorizing the call to `new-things`, the gateway sends the caller's access token as the `subject_token` to the [RFC 8693 exchange endpoint](https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1). It uses the configured exchange client and `new-things-exchange` Secret, and requests a token for `https://new-things.example.com/mcp`. The issuer must permit that exchange.
 3. The gateway sends `tools/call` for `search` with the exchanged bearer token. It sends neither the original caller token nor the broker's discovery token. If exchange fails, the call fails without fallback. The shared catalog still comes from broker discovery.
 
 ## Per-user discovery and calls to `peruser-things`
 
 1. The issuer intentionally issues the caller an access token valid for both the gateway and `peruser-things`. The client presents it at `/mcpstuff`. The gateway validates the token for its own resource and checks that it is also intended for the configured MCP server before forwarding it.
-2. For `tools/list`, the gateway forwards the unchanged bearer token to `peruser-things`. The server validates the token for its own resource and returns that caller's tools. The gateway prefixes the names before adding them to the aggregate list. No broker catalog is used for this provider.
-3. For `tools/call` to `peruser_things_search`, the gateway checks any configured Praxis call policy before forwarding `search` with the same bearer token. The server validates the token for its own resource.
+2. On a cache miss or refresh for `tools/list`, the explicit passthrough rule forwards the unchanged token only to `peruser-things`. The server validates it and returns the caller's tools. Praxis caches them by backend and caller credential scope, then adds their prefixed names to the selected aggregate. No shared catalog is used for this provider.
+3. For `tools/call` to `peruser_things_search`, the gateway independently authorizes the resolved call before forwarding `search` with that token. The server validates the token for its own resource.
 
 If the token is valid only for the gateway, do not forward it. Omit `peruser-things` from the caller's list and reject calls to it without falling back to a shared credential. The two broker-discovered providers remain available.
 
 Passthrough is an explicit opt-in. Review which components receive the token and which trust boundaries it crosses. [The proposal recommends token exchange](api.md#55-mcp-publication-and-agent-routing-uc6) when the gateway and MCP server should not accept the same credential.
 
-## Tool authorization exploration
+## Tool authorization
 
-Tool authorization is TBD. This example shows the native Praxis policy fragment as it would appear in the MCP chain's policy file, not a field on `AIGateway` or `MCP`. Keep the generated JWT authentication configuration and use the [Keycloak claim mapper](https://github.com/praxis-proxy/policy/blob/main/crates/builtins/src/plugins/identity_jwt/presets/keycloak.json) to populate `subject.roles` from the verified access token's `realm_access.roles` claim.
+This native Praxis policy fragment illustrates call authorization, not the
+unfinalized attachment format for `MCP` governance. The gateway uses its
+generated JWT authentication configuration and the [Keycloak claim mapper](https://github.com/praxis-proxy/policy/blob/main/crates/builtins/src/plugins/identity_jwt/presets/keycloak.json)
+to populate `subject.roles` from the verified token's `realm_access.roles` claim.
 
 ```yaml
 routes:
@@ -198,4 +212,6 @@ routes:
 
 These [native APL tool routes](https://github.com/praxis-proxy/praxis/blob/main/docs/filters/http/security/policy.md) assume the classifier presents the public tool name to the policy filter before prefix stripping. A caller with `things-reader` passes the call check for `new_things_search` and `peruser_things_search`. Calling `old_things_search` also requires `legacy-reader`; if the check fails, the gateway does not send the backend API key.
 
-`pre_invocation` checks calls only. These rules do not filter `tools/list` or produce the allowed-tool set that the Praxis MCP POC uses. The open question is how to apply the same policy to each list candidate so that tools a caller cannot invoke are also omitted.
+`pre_invocation` checks calls only. The intended list policy also omits tools
+that callers cannot invoke. [Praxis #2328](https://github.com/praxis-proxy/ai/issues/2328)
+tracks the list-policy hook; this fragment does not implement it.

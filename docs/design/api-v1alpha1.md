@@ -53,8 +53,8 @@ readiness for the current specification.
 | AIGateway | Its Tenant is ready, gateway configuration and required references are valid, the generated configuration is applied, and the backing runtime reports ready for that configuration. |
 | ModelProvider | Its Tenant is ready, its format and connection target are valid, any Service reference resolves, and configured credential references and Secret keys resolve and are authorized. |
 | Model | Its Tenant and referenced ModelProviders are ready, its configuration is valid, it wins any published-name conflict, and it is configured on every inference-enabled gateway belonging to its Tenant, each of which must be ready. |
-| MCPProvider | Required references resolve, and the controller has written valid discovery broker configuration and the required backend settings for each eligible gateway. No gateway or MCP publication is required. |
-| MCP | The provider reference resolves to a ready MCPProvider in the same Tenant, the publication is valid, and the controller has written it into the Praxis configuration for every eligible gateway. At least one eligible gateway is required. |
+| MCPProvider | Required references resolve and the controller can generate valid backend and discovery settings. It has rendered the settings needed on eligible gateways, if any. No MCP publication is required. |
+| MCP | All provider references resolve to ready MCPProviders in the same namespace and Tenant, the aggregate is valid, and the controller has written it into the Praxis configuration for every eligible gateway. At least one eligible gateway is required. |
 
 A Model with no inference-enabled gateways has `Ready=False`, reason
 `DependencyNotReady`, and a message explaining why. Tenant and ModelProvider
@@ -166,12 +166,14 @@ inference and MCP capabilities, and governance directly on the resource in v1alp
 | `runtime` | Gateway runtime settings, such as replica count. |
 | `endpoint` | Shared gateway exposure settings: port and optional TLS certificate reference. |
 | `inference` | Optional inference capability with explicitly selected inference APIs. |
-| `mcp` | Optional MCP capability; an empty stanza enables MCP. |
+| `mcp` | Optional MCP capability; `mcp: {}` enables MCP at `/mcp`. |
+| `mcp.path` | Public MCP path on the shared listener. Defaults to `/mcp` when omitted. |
+| `mcp.governance` | Optional default inbound authentication and authorization for MCP aggregates. |
 | `governance` | Inline governance: authentication identities and guardrails applied on the shared listener. |
 
-Gateway governance applies to inference and MCP processing on the shared listener.
-Authentication is configured on the gateway; capability-specific governance
-overrides, custom API extension properties, and templates are deferred.
+Gateway governance applies on the shared listener. `mcp.governance` sets MCP
+defaults; an [MCP](#mcp) can override authentication and authorization
+independently. This does not add capability-specific governance for inference.
 
 ### Capability configuration
 
@@ -181,7 +183,9 @@ TLS certificate Secret in the gateway's namespace.
 
 `spec.inference` and `spec.mcp` select capabilities served through that endpoint.
 At least one must be configured; omission disables that capability. An empty
-`mcp: {}` stanza enables MCP without additional capability settings.
+`mcp: {}` stanza enables stateless MCP at `/mcp`. Set `spec.mcp.path` to change
+the path for all MCP operations and aggregates on this gateway. An `MCP` cannot
+override the path. Backend endpoints are independent of this path.
 
 Under `inference`, `chatCompletions` and `responses` are named API configuration
 stanzas. Omission disables that API; an empty stanza selects it without
@@ -206,6 +210,8 @@ by name in the gateway's namespace.
   in the gateway's namespace.
 - At least one of `inference` or `mcp` must be configured. An `inference` block
   must select at least one supported API.
+- When specified, `mcp.path` must be an absolute path without a query or
+  fragment and must not conflict with another enabled API route on the listener.
 - `endpoint` is required, with a port in the range 1–65535.
 - A configured `endpoint.tls` block requires `certificateRef`, resolving in the
   gateway's namespace.
@@ -541,27 +547,27 @@ later iteration.
 
 ### Definition
 
-An MCPProvider registers an MCP server for a Tenant. It configures the
-discovery broker and the backend settings that the Tenant's eligible gateways
-need for routing. Registration alone adds nothing to a client's `tools/list`
-and creates no route for `tools/call`.
+An MCPProvider registers one stateless MCP backend for a Tenant. It defines the
+backend and its discovery settings for Praxis. Registration alone publishes no
+catalog and creates no client route.
 
 | Configuration | Purpose |
 | --- | --- |
 | `tenantRef` | Required, immutable reference to the owning Tenant. |
 | Backend endpoint | Address of the MCP server. The provider owner may change it without replacing publications. |
 | Discovery mode | The provider owner chooses broker discovery or per-user discovery. An MCP publication cannot override this choice. |
-| Discovery credential | Optional credential for background discovery only, such as a Secret-backed API key or OAuth client credentials. Per-user discovery does not use a broker credential. |
+| Discovery credential | Optional for shared discovery. Omit it for anonymous discovery when supported by the backend, or configure a Secret-backed API key or OAuth client credentials. Per-user discovery does not use a shared credential. |
 
 ### Discovery and credentials
 
-With **broker discovery**, the broker fetches one catalog of original tool
-names for the provider. The broker does not read MCP publications or
-authorize users.
+With **broker discovery**, the existing Praxis broker discovers and caches a
+shared catalog on demand. The controller renders settings; it does not fetch
+catalogs. The provider's discovery credentials are not used for tool calls.
 
-With **per-user discovery**, the broker does not fetch a catalog for the
-provider. The gateway fetches `tools/list` on behalf of the caller using
-upstream authentication configured on the `MCP` publication.
+With **per-user discovery**, Praxis fetches `tools/list` with the credential
+selected by aggregate governance for that backend and verified caller. Praxis
+caches results by backend and caller credential scope and merges them with
+shared catalogs. Authenticate the caller before caller-scoped discovery.
 
 ### Namespace, validation and readiness
 
@@ -575,7 +581,7 @@ upstream authentication configured on the `MCP` publication.
 
 ### Example
 
-This provider registers a server that allows anonymous background discovery.
+This provider registers a server that allows anonymous shared discovery.
 The endpoint and discovery field shapes in the examples are illustrative.
 
 ```yaml
@@ -594,89 +600,108 @@ spec:
 
 ### Out of scope
 
-- Publishing tools, assigning public name prefixes, or granting client access
-  through MCPProvider.
+- Publishing capabilities, assigning public name prefixes, or granting client
+  access through MCPProvider.
 
 ## MCP
 
 ### Definition
 
-An MCP publishes one MCPProvider through the `/mcp` endpoint on each eligible
-gateway in its Tenant. Clients use that endpoint to list tools and call them;
-publication does not create a separate URL for the server.
+An MCP publishes one aggregate from a nonempty list of MCPProviders. All
+aggregates on a gateway use its configured MCP path. The optional virtual-server
+header match selects an aggregate, not an individual provider.
 
 | Field | Purpose |
 | --- | --- |
 | `tenantRef` | Required, immutable reference to the owning Tenant. |
-| `providers` | Exactly one upstream provider mapping in v1alpha1. |
-| `providers[].providerRef` | Required, immutable reference to an MCPProvider in the same namespace and Tenant. |
-| `prefix` | Optional public tool-name prefix for broker discovery; required and nonempty for per-user discovery. The author can add or change it in place. |
-| `governance` | Inline publication governance. This iteration defines upstream authentication only. |
-| `governance.authentication` | Proposed configuration for credentials used on tool calls and on per-user list requests. It does not configure client authentication or broker discovery. |
+| `providers` | Required, nonempty list of upstream provider mappings. |
+| `providers[].providerRef` | Required reference to an MCPProvider in the same namespace and Tenant. |
+| `providers[].prefix` | Public name prefix for this provider within the aggregate. Optional for shared tool discovery, nonempty for per-user tool discovery and for `ui://` resource federation. |
+| Virtual-server header match | Optional match on the virtual-server header. Omit it for the default aggregate, which serves requests without the header. The field shape is illustrative. |
+| `governance` | Optional aggregate-level policy. It can override the gateway's MCP inbound authentication and authorization independently and configure upstream delegation. No governance fields on individual provider mappings. |
 
 ### Namespace, validation and publication
 
-Like Model, MCP references its Tenant rather than an AIGateway. An eligible
-gateway has MCP enabled and a controller-managed Proxy. The proposal excludes
-gateways using `spec.proxyRef` from automatic configuration and readiness;
-this exclusion is a [PR discussion point](api.md#55-mcp-publication-and-agent-routing-uc6).
+Like Model, MCP references its Tenant rather than a gateway. The controller
+publishes it to the Tenant's MCP-enabled gateways with controller-managed
+Proxies. It leaves external `spec.proxyRef` Proxies untouched and excludes them
+from publication readiness.
 
-The MCP and MCPProvider may be created in either order. If the referenced
-provider is missing, the MCP remains unpublished with `Ready=False`, reason
-`DependencyNotReady`, and a message naming the provider. With no eligible
-gateway it reports the same reason and identifies the missing dependency.
-Provider and gateway changes trigger reconciliation without reapplying the MCP.
-A per-user publication without a prefix is not ready and contributes no routes.
+If any referenced provider is missing or not ready, or if there are no eligible
+gateways, the aggregate stays unpublished with `Ready=False`, reason
+`DependencyNotReady`, and a message identifying the dependency. A per-user
+entry without a prefix is invalid and the aggregate is not published. Provider
+and gateway changes trigger reconciliation without reapplying the MCP.
 
-If configuration succeeds on only some eligible gateways, those configurations
-remain in place. The MCP reports `Ready=False` and names the outstanding
-gateways. Deleting the MCP removes only its publication from generated config;
-deleting the provider also withdraws the publication but leaves the MCP intact.
-Withdrawal takes effect on each gateway when Praxis loads the new config.
+If the controller can configure only some eligible gateways, it keeps the
+successful configurations and reports `Ready=False` with the remaining
+gateways. Deleting an MCP withdraws only its aggregate. Deleting a referenced
+provider also withdraws the affected aggregate but leaves the MCP resource.
+Withdrawal takes effect when Praxis loads the updated configuration.
 
-### Tool names and conflicts
+### Virtual-server selection and catalog
 
-Without a prefix, broker-discovered tools retain their backend names. With
-`prefix: finance_`, clients call `finance_search` and the backend receives
-`search`. Any native policy that matches the public name must be updated
-when the prefix changes.
+Requests with no virtual-server header select the default aggregate, if one
+exists. A supplied header must match a virtual server; an unknown value fails
+without falling back to the default. Listing, calling, and retrieving
+capabilities use the same selection. Providers outside the selected aggregate
+are neither listed nor routable there.
 
-- **Duplicate nonempty prefix on a gateway:** earliest MCP creation timestamp
-  wins; lower UID breaks a tie. The same rule applies after prefix edits. The
-  loser is unpublished with `Ready=False`, reason `PrefixConflict`.
-- **Broker catalog update:** if a new public name conflicts with one already
-  served by another publication, report it and reject that publication's whole
-  tool-list update. Keep the previous tools and routes.
-- **Per-user list:** entries may have the same public name. On a call, prefer
-  an exact tool route; otherwise select the longest matching publication
-  prefix. Runtime catalog collisions do not change readiness.
+More than one default aggregate or overlapping header matches on an eligible
+gateway are configuration conflicts. How conflicts are resolved and reported
+is open. This is distinct from runtime tool-name conflicts.
+
+The selected providers contribute tools, prompts, and eligible resources without
+separate enablement flags. Prefixes apply to tool and prompt names and to the
+URI authority of `ui://` resources. Other resource schemes and `ui://` resources
+without a prefix are not federated. Praxis reverses the public name or URI
+mapping on dispatch and rewrites matching resource references in tool results.
+
+For shared tool-name conflicts, the earlier backend in generated config order
+keeps the name and the later backend's conflicting listing is excluded. The
+controller renders a stable order. A call must match an exact public tool name
+in the applicable catalog; there is no longest-prefix fallback. Runtime
+catalog conflicts do not change readiness.
 
 ### Authentication and authorization
 
-The AIGateway authenticates the client at `/mcp`. Tool authorization is TBD.
-This iteration adds no MCP-specific authorization fields to AIGateway or MCP.
-The [native Praxis policy example](mcp.md#tool-authorization-exploration) shows
-CEL call checks. Applying the same decision to individual `tools/list` entries
-is still open.
+For inbound authentication and authorization, an MCP inherits each policy from
+`AIGateway.spec.mcp.governance` unless it supplies a replacement for that
+policy. An omitted or empty governance block inherits both. Replacements do
+not merge rules. Reuse OIDC and API-key verification. Serve one unauthenticated
+OAuth protected-resource metadata document for the public MCP URL. It lists
+the authorization servers configured by all effective policies on that URL,
+requires no virtual-server header, and is omitted if no aggregate uses OAuth.
+
+Pass native PPE authorization policy through without adding MCP-specific roles
+or authorization rules. Filter each list and independently check each tool call,
+prompt retrieval, or resource read. Authorize calls before delegating
+credentials or dispatching upstream. The exact API representation of native
+policy and the Praxis list-policy hook are not finalized. See the
+[worked policy example](mcp.md#tool-authorization).
 
 ### Upstream authentication
 
-`MCP.spec.governance.authentication` configures how the gateway authenticates to
-the backend for `tools/call`; it does not override client authentication on
-`AIGateway`. With broker discovery, the gateway can use a static API key from
-a Secret or exchange the caller's access token for a backend-specific token.
-Neither option affects the broker's background discovery.
+Configure upstream delegation in aggregate-level `MCP` governance, separately
+from inbound authentication and from the provider's shared discovery credentials.
+Call credentials can use a Secret-backed key, RFC 8693 exchange, or a
+caller-specific Vault lookup. Rules that vary by backend belong in native
+policy, not in per-provider API fields. Verify that PPE exposes the trusted
+resolved backend to native policy before authorization and delegation,
+including the target of each caller-scoped discovery request. The exact
+policy attribute is open.
 
-With per-user discovery, use token exchange or explicit passthrough for both
-upstream `tools/list` and `tools/call`. Passthrough requires a token intended
-for both the gateway and the configured MCP server. Both validate it for
-their own resource. On failure, do not fall back to the broker catalog,
-passthrough, or a service credential. See the [security trade-off in the proposal](api.md#55-mcp-publication-and-agent-routing-uc6).
+For per-user discovery use exchange or explicit passthrough for upstream
+`tools/list` and `tools/call`. Enable passthrough only for the intended backend.
+Both the gateway and that backend validate the token for their own resource.
+Never forward a gateway-only token. Failed delegation blocks calls; a failed
+per-user fetch omits that backend's tools without falling back to a shared
+catalog or credential. See the [passthrough trade-off](api.md#55-mcp-publication-and-agent-routing-uc6).
 
 ### Example
 
 This publication exposes the provider above. If its catalog contains `search`,
-an authorized caller sees `finance_search` on the Tenant's `/mcp` endpoint.
+an authorized caller sees `finance_search` on the gateway's MCP endpoint (`/mcp` by default).
 
 ```yaml
 apiVersion: aigateway.praxis.io/v1alpha1
@@ -690,17 +715,17 @@ spec:
   providers:
     - providerRef:
         name: finance-tools
-  prefix: finance_
+      prefix: finance_
 ```
 
 See the [worked MCP aggregation example](mcp.md) for the full Tenant and gateway configuration and the discovery and tool-call flows.
 
 ### Out of scope
 
-- Publishing a curated subset of tools independently of caller permissions
-  (a virtual MCP server).
-- A client URL per backend or a gateway selector on the publication.
-- Multiple providers on one MCP publication.
+- A client URL per backend, per-`MCP` path or host, or gateway selector on the
+  publication.
+- Discovery-only views that hide tools from listing but leave them callable.
+- Stateful MCP and managed inference tool calling.
 
 ## Agent
 
