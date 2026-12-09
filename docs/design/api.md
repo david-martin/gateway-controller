@@ -387,8 +387,8 @@ The API keeps three concerns separate. A platform operator enables paths and wir
 
 **Tool authorization:** The operator supplies native PPE policy under gateway MCP defaults or publication `governance`. There is no separate policy resource or MCP-specific role field. The exact YAML shape for supplying that config is an API detail. Applying the config to MCP requests is a separate runtime concern:
 
-- **`tools/call`** names one tool. Praxis resolves it and PPE checks whether the caller can invoke it. For example, if `old_things_search` requires `legacy-reader`, a caller without that role is denied before any upstream request or credential delegation.
-- **`tools/list`** names no tool. The broker assembles the candidate catalog. Praxis must provide PPE with the caller and each candidate's identity so the same rule can omit `old_things_search` from the response. This needs a runtime integration, not another API field. A list result never substitutes for the call-time check.
+- **`tools/call`** names one tool. Praxis resolves it and PPE checks whether the caller can invoke it. For example, if `tickets_escalate` requires `support-lead`, a caller without that role is denied before any upstream request or credential delegation.
+- **`tools/list`** names no tool. The broker assembles the candidate catalog. Praxis must provide PPE with the caller and each candidate's identity so the same rule can omit `tickets_escalate` from the response. This needs a runtime integration, not another API field. A list result never substitutes for the call-time check.
 
 Tool authorization answers whether the caller may use the public tool. Backend identity also lets policy select the right upstream credential, including for per-user discovery when there is no tool name in the request.
 

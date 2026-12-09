@@ -1,10 +1,11 @@
-# Worked example: Aggregate three MCP servers
+# Worked example: IT service desk
 
-One `AIGateway` enables `/mcpstuff` and `/mcp/legacy` on
-`https://things.example.com:8443`. The default aggregate at `/mcpstuff`
-combines `old-things`, `new-things`, and `peruser-things`. A second aggregate
-serves `old-things` at `/mcp/legacy`. A header-selected virtual aggregate at
-`/mcpstuff` curates a tool and a prompt from `old-things`.
+One `AIGateway` serves `https://it-support.example.com:8443`. The main
+publication at `/mcp` gives help-desk staff access to a knowledge base, a ticket
+system, and device tools. A search bot uses `/mcp/knowledge`, which exposes only
+the knowledge base. A first-line support assistant uses a header-selected
+catalog on `/mcp` with just article search, ticket lookup, and a troubleshooting
+prompt.
 
 This example is illustrative, not apply-ready. The
 [enabled gateway paths](api-v1alpha1.md#capability-configuration) do not
@@ -14,201 +15,229 @@ than shown as runnable policy.
 
 ## Configuration
 
-The `things` namespace must contain these Secrets:
+The `it-support` namespace must contain these Secrets:
 
 | Secret | Contents |
 | --- | --- |
-| `things-gateway-tls` | TLS certificate and key for `things.example.com`. |
-| `old-things-discovery` | `api-key`: key for shared discovery requests. |
-| `old-things-calls` | `api-key`: a different key for `tools/call` requests. |
-| `new-things-oauth` | `client-id` and `client-secret`: OAuth client credentials for shared discovery. |
-| `new-things-exchange` | `client-secret`: OAuth client secret used by the gateway for tool-call token exchange. |
+| `it-support-tls` | TLS certificate and key for `it-support.example.com`. |
+| `knowledge-discovery` | `api-key`: key for shared discovery requests. |
+| `knowledge-calls` | `api-key`: a different key for tool calls. |
+| `service-desk-discovery` | `client-id` and `client-secret`: OAuth client credentials for shared discovery. |
+| `service-desk-exchange` | `client-secret`: OAuth client secret for tool-call token exchange. |
 
 ```yaml
 apiVersion: aigateway.praxis.io/v1alpha1
 kind: Tenant
 metadata:
-  name: things
-  namespace: things
+  name: it-support
+  namespace: it-support
 spec:
   authorizedIdentities:
     - type: OIDC
   authorizedCredentials:
-    - secretRef: { name: old-things-discovery }
-    - secretRef: { name: old-things-calls }
-    - secretRef: { name: new-things-oauth }
-    - secretRef: { name: new-things-exchange }
+    - secretRef: { name: knowledge-discovery }
+    - secretRef: { name: knowledge-calls }
+    - secretRef: { name: service-desk-discovery }
+    - secretRef: { name: service-desk-exchange }
 ---
 apiVersion: aigateway.praxis.io/v1alpha1
 kind: AIGateway
 metadata:
-  name: things-gateway
-  namespace: things
+  name: it-support-gateway
+  namespace: it-support
 spec:
-  tenantRef: { name: things }
+  tenantRef: { name: it-support }
   endpoint:
     port: 8443
     tls:
-      certificateRef: { name: things-gateway-tls }
+      certificateRef: { name: it-support-tls }
   mcp:
-    paths: [/mcpstuff, /mcp/legacy]
+    paths: [/mcp, /mcp/knowledge]
     governance:
       authentication:
         - type: OIDC
-          issuerURL: https://sso.example.com/realms/things
-          audiences: [things-gateway]
+          issuerURL: https://sso.example.com/realms/it-support
+          audiences: [it-support-gateway]
 ---
 apiVersion: aigateway.praxis.io/v1alpha1
 kind: MCPProvider
 metadata:
-  name: old-things
-  namespace: things
+  name: knowledge-base
+  namespace: it-support
 spec:
-  tenantRef: { name: things }
-  endpoint: https://old-things.example.com/mcp
+  tenantRef: { name: it-support }
+  endpoint: https://knowledge-base.example.com/mcp
   discovery:
     mode: Broker
     authentication:
       type: APIKey
       header: X-Discovery-Key
-      secretRef: { name: old-things-discovery, key: api-key }
+      secretRef: { name: knowledge-discovery, key: api-key }
 ---
 apiVersion: aigateway.praxis.io/v1alpha1
 kind: MCPProvider
 metadata:
-  name: new-things
-  namespace: things
+  name: service-desk
+  namespace: it-support
 spec:
-  tenantRef: { name: things }
-  endpoint: https://new-things.example.com/mcp
+  tenantRef: { name: it-support }
+  endpoint: https://service-desk.example.com/mcp
   discovery:
     mode: Broker
     authentication:
       type: OAuth2ClientCredentials
-      tokenURL: https://sso.example.com/realms/things/protocol/openid-connect/token
-      clientIDRef: { name: new-things-oauth, key: client-id }
-      clientSecretRef: { name: new-things-oauth, key: client-secret }
+      tokenURL: https://sso.example.com/realms/it-support/protocol/openid-connect/token
+      clientIDRef: { name: service-desk-discovery, key: client-id }
+      clientSecretRef: { name: service-desk-discovery, key: client-secret }
 ---
 apiVersion: aigateway.praxis.io/v1alpha1
 kind: MCPProvider
 metadata:
-  name: peruser-things
-  namespace: things
+  name: device-management
+  namespace: it-support
 spec:
-  tenantRef: { name: things }
-  endpoint: https://peruser-things.example.com/mcp
+  tenantRef: { name: it-support }
+  endpoint: https://device-management.example.com/mcp
   discovery:
     mode: PerUser
 ---
 apiVersion: aigateway.praxis.io/v1alpha1
 kind: MCPPublication
 metadata:
-  name: things
-  namespace: things
+  name: it-support
+  namespace: it-support
 spec:
-  tenantRef: { name: things }
+  tenantRef: { name: it-support }
   match:
-    path: /mcpstuff
+    path: /mcp
   providers:
-    - providerRef: { name: old-things }
-      prefix: old_things_
-    - providerRef: { name: new-things }
-      prefix: new_things_
-    - providerRef: { name: peruser-things }
-      prefix: peruser_things_
+    - providerRef: { name: knowledge-base }
+      prefix: knowledge_
+    - providerRef: { name: service-desk }
+      prefix: tickets_
+    - providerRef: { name: device-management }
+      prefix: devices_
 ---
 apiVersion: aigateway.praxis.io/v1alpha1
 kind: MCPPublication
 metadata:
-  name: legacy
-  namespace: things
+  name: knowledge-search
+  namespace: it-support
 spec:
-  tenantRef: { name: things }
+  tenantRef: { name: it-support }
   match:
-    path: /mcp/legacy
+    path: /mcp/knowledge
   providers:
-    - providerRef: { name: old-things }
-      prefix: old_things_
+    - providerRef: { name: knowledge-base }
+      prefix: knowledge_
 ---
 apiVersion: aigateway.praxis.io/v1alpha1
 kind: MCPPublication
 metadata:
-  name: legacy-search
-  namespace: things
+  name: first-line-support
+  namespace: it-support
 spec:
-  tenantRef: { name: things }
+  tenantRef: { name: it-support }
   match:
-    path: /mcpstuff
+    path: /mcp
     header:
       name: X-Mcp-Virtualserver
-      value: things/legacy-search
+      value: it-support/first-line-support
   providers:
-    - providerRef: { name: old-things }
-      prefix: old_things_
+    - providerRef: { name: knowledge-base }
+      prefix: knowledge_
+    - providerRef: { name: service-desk }
+      prefix: tickets_
   catalog:
-    tools: [old_things_search]
-    prompts: [old_things_search_help]
+    tools: [knowledge_search, tickets_lookup]
+    prompts: [knowledge_troubleshoot]
 ```
 
 ## Shared discovery and client listing
 
-1. When shared discovery needs a fetch, Praxis requests `tools/list` from
-   `old-things` with `X-Discovery-Key` from `old-things-discovery`. It does not
-   send the tool-call key.
-2. For `new-things`, Praxis uses `new-things-oauth` to obtain a discovery token
-   from the configured OAuth endpoint. The issuer sets its lifetime. Praxis
-   uses this token for discovery, not for tool calls. `peruser-things` has no
-   shared discovery credential and makes no shared fetch.
-3. On `tools/list`, the gateway authenticates the caller. Praxis combines the
-   selected aggregate's shared tools with its per-user results and filters the
-   list through policy. If all three return `search`, their public names are
-   `old_things_search`, `new_things_search`, and `peruser_things_search`.
+1. On a shared cache miss or refresh, Praxis requests `tools/list` from
+   `knowledge-base` with `X-Discovery-Key` from `knowledge-discovery`. It does
+   not send the separate tool-call key.
+2. Praxis uses OAuth client credentials from `service-desk-discovery` to obtain
+   a shared discovery token. The issuer sets its lifetime. Praxis does not
+   use this token for ticket calls.
+3. `device-management` has no shared discovery credential. On `tools/list`,
+   Praxis authenticates the caller, combines the selected publication's shared
+   tools with any per-user results, and filters the list through policy.
 
-On `/mcpstuff`, a headerless request selects `things`.
-`X-Mcp-Virtualserver: things/legacy-search` selects the curated aggregate on
-that same path. A headerless request on `/mcp/legacy` selects `legacy`.
-An unknown `X-Mcp-Virtualserver` value on `/mcpstuff` fails without falling
-back. `/mcp/legacy` has no header matcher, so headers do not affect its
-selection. Both paths inherit gateway OIDC governance and have their own
-unauthenticated OAuth metadata documents.
+## Select a publication
 
-For `legacy-search`, other tools and prompts remain unavailable for both
-listing and invocation, even if the caller would otherwise be authorized.
-The allowlists do not affect resources from `old-things`, which remain
-subject to resource eligibility and policy. Setting `catalog.tools: []`
-would expose no tools; omitting it would expose all discovered tools
-permitted by policy. The prompt allowlist follows the same rule.
+| Request | Publication | Use |
+| --- | --- | --- |
+| `/mcp`, no selector header | `it-support` | Help-desk staff use the full set of providers, subject to caller permissions. |
+| `/mcp/knowledge` | `knowledge-search` | An internal search bot uses the same knowledge base without access to tickets or device tools on this path. |
+| `/mcp` with `X-Mcp-Virtualserver: it-support/first-line-support` | `first-line-support` | A triage assistant can search articles, look up tickets, and use the troubleshooting prompt. |
+
+An unknown selector value on `/mcp` fails without falling back. The knowledge
+path has no header matcher. All three publications inherit the gateway's OIDC
+settings. Each path has its own unauthenticated OAuth metadata document.
+
+The header selects a catalog, not a role. For example, a support lead can
+escalate a ticket on the full publication, but `tickets_escalate` is neither
+listed nor callable on `first-line-support`. Device tools are also unavailable
+there because that publication does not wire in `device-management`.
+The allowlists cover tools and prompts, not resources. Omit an allowlist to
+keep all discovered entries of that kind permitted by policy, or set it to
+`[]` to expose none.
 
 ## Upstream credential rules
 
-Attach native delegation policy to each `MCPPublication`. `things` needs the
-three backend rules below; `legacy` and `legacy-search` need only the
-`old-things` rule. Match on the trusted resolved backend, not a client-supplied
-header. Whether PPE exposes that backend to CEL at each policy decision point,
-and the exact attribute to use, still needs verification. These are policy
-rules, not fields on `providers` entries.
+Configure native delegation policy in publication governance. `it-support`
+needs all three backend rules below, `knowledge-search` needs only the
+knowledge-base rule, and `first-line-support` needs the knowledge-base and
+service-desk rules. Select credentials using the trusted resolved backend,
+not the caller's selector header. The controller prototype will inform the
+governance YAML, and the generated configuration must be run in Praxis to
+verify which backend attribute PPE can use at each decision point.
 
-## Tool calls to `old-things`
+## Call the knowledge base with a separate API key
 
-1. The client sends `tools/call` for `old_things_search` to `/mcpstuff` with its OIDC bearer token. The gateway authenticates the caller.
-2. The gateway resolves `old_things_search` to `search` on `old-things`, then authorizes the resolved call.
-3. Only after authorization does the gateway inject `X-Tool-Call-Key` from `old-things-calls` and send the call. It sends neither the caller's OIDC token nor `X-Discovery-Key`.
+1. A user or search bot calls `knowledge_search` with an OIDC access token.
+   The gateway authenticates the caller.
+2. Praxis resolves `knowledge_search` to `search` on `knowledge-base`.
+   PPE checks that the caller has `knowledge-reader`.
+3. After authorization, Praxis injects `X-Tool-Call-Key` from `knowledge-calls`
+   and forwards the call. It sends neither the OIDC token nor the discovery key.
 
-The call uses **credential substitution**, not per-user token exchange. Every authorized caller uses the same backend API key.
+Every authorized caller uses the same backend call key.
 
-## Tool calls to `new-things`
+## Exchange a caller token for ticket operations
 
-1. The client sends `tools/call` for `new_things_search` to the same gateway endpoint. The gateway authenticates the caller with OIDC.
-2. After resolving and authorizing the call to `new-things`, the gateway sends the caller's access token as the `subject_token` to the [RFC 8693 exchange endpoint](https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1). It uses the configured exchange client and `new-things-exchange` Secret, and requests a token for `https://new-things.example.com/mcp`. The issuer must permit that exchange.
-3. The gateway sends `tools/call` for `search` with the exchanged bearer token. It sends neither the original caller token nor the broker's discovery token. If exchange fails, the call fails without fallback. The shared catalog still comes from broker discovery.
+1. An agent calls `tickets_lookup` with an OIDC access token. After authentication,
+   Praxis resolves the call to `lookup` on `service-desk` and PPE checks for
+   `support-agent`. On the full publication, `tickets_escalate` instead checks
+   for `support-lead`.
+2. After authorization, Praxis sends the caller's access token as the
+   `subject_token` to the [RFC 8693 exchange endpoint](https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1).
+   It uses the configured exchange client and `service-desk-exchange` Secret
+   to request a token for `https://service-desk.example.com/mcp`. The issuer
+   must permit the exchange.
+3. Praxis calls the ticket system with the exchanged token so that the backend
+   can act on behalf of the agent. It sends neither the original token nor
+   the shared discovery token. Exchange failure blocks the call.
 
-## Per-user discovery and calls to `peruser-things`
+## Discover and call device tools with the caller's token
 
-1. The issuer intentionally issues the caller an access token valid for both the gateway and `peruser-things`. The client presents it at `/mcpstuff`. The gateway validates the token for its own resource and checks that it is also intended for the configured MCP server before forwarding it.
-2. On a cache miss or refresh for `tools/list`, the explicit passthrough rule forwards the unchanged token only to `peruser-things`. The server validates it and returns the caller's tools. Praxis caches them by backend and caller credential scope, then adds their prefixed names to the selected aggregate. No shared catalog is used for this provider.
-3. For `tools/call` to `peruser_things_search`, the gateway independently authorizes the resolved call before forwarding `search` with that token. The server validates the token for its own resource.
+1. The issuer intentionally issues an access token valid for both the gateway
+   and `device-management`. The gateway validates it for its own resource and
+   checks that the token is also intended for the configured backend before
+   forwarding it.
+2. On a per-user cache miss or refresh, the explicit passthrough rule forwards
+   the unchanged token to `device-management` for `tools/list`. The backend
+   validates it and advertises `diagnose` only to callers with device diagnostics
+   permissions. Praxis caches results by backend and caller credential scope.
+3. A call to `devices_diagnose` resolves to `diagnose` on `device-management`.
+   PPE checks for `endpoint-admin` before Praxis forwards the same token.
+   The backend validates the token and enforces device access.
 
-If the token is valid only for the gateway, do not forward it. Omit `peruser-things` from the caller's list and reject calls to it without falling back to a shared credential. The two broker-discovered providers remain available.
+If the token is valid only for the gateway, do not forward it. The device tools
+are omitted from the list and calls to them fail. The shared knowledge and
+ticket catalogs remain available.
 
 Passthrough is an explicit opt-in. Review which components receive the token and which trust boundaries it crosses. [The proposal recommends token exchange](api.md#55-mcp-publication-and-agent-routing-uc6) when the gateway and MCP server should not accept the same credential.
 
@@ -226,27 +255,33 @@ Local resolution does not send an upstream request or delegate credentials.
 
 ```yaml
 routes:
-  - tool: old_things_search
+  - tool: knowledge_search
     authorization:
       pre_invocation:
         - cel:
-            expr: >-
-              has(subject.roles) &&
-              'things-reader' in subject.roles &&
-              'legacy-reader' in subject.roles
-  - tool: new_things_search
+            expr: "has(subject.roles) && 'knowledge-reader' in subject.roles"
+  - tool: tickets_lookup
     authorization:
       pre_invocation:
         - cel:
-            expr: "has(subject.roles) && 'things-reader' in subject.roles"
-  - tool: peruser_things_search
+            expr: "has(subject.roles) && 'support-agent' in subject.roles"
+  - tool: tickets_escalate
     authorization:
       pre_invocation:
         - cel:
-            expr: "has(subject.roles) && 'things-reader' in subject.roles"
+            expr: "has(subject.roles) && 'support-lead' in subject.roles"
+  - tool: devices_diagnose
+    authorization:
+      pre_invocation:
+        - cel:
+            expr: "has(subject.roles) && 'endpoint-admin' in subject.roles"
 ```
 
-These [native APL tool routes](https://github.com/praxis-proxy/praxis/blob/main/docs/filters/http/security/policy.md) assume the classifier presents the public tool name to the policy filter before prefix stripping. A caller with `things-reader` passes the call check for `new_things_search` and `peruser_things_search`. Calling `old_things_search` also requires `legacy-reader`; if the check fails, the gateway does not send the backend API key.
+These [native APL tool routes](https://github.com/praxis-proxy/praxis/blob/main/docs/filters/http/security/policy.md)
+assume that the classifier presents public tool names to PPE before prefix
+stripping. Use the routes for the tools exposed by each publication. For
+example, a caller without `support-lead` is denied when calling
+`tickets_escalate` on the full publication, before any token exchange.
 
 `pre_invocation` checks calls only. The intended list policy also omits tools
 that callers cannot invoke. [Praxis #2328](https://github.com/praxis-proxy/ai/issues/2328)
