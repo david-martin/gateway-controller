@@ -171,9 +171,9 @@ inference and MCP capabilities, and governance directly on the resource in v1alp
 | `mcp.governance` | Optional default inbound authentication and authorization for MCP aggregates. |
 | `governance` | Inline governance: authentication identities and guardrails applied on the shared listener. |
 
-Gateway governance applies on the shared listener. `mcp.governance` sets MCP
-defaults; an [MCPPublication](#mcppublication) can override authentication and authorization
-independently. This does not add capability-specific governance for inference.
+`mcp.governance` sets MCP defaults. An [MCPPublication](#mcppublication) can
+override authentication and authorization independently. MCP caller
+authentication does not fall back to the gateway-wide authentication block.
 
 ### Capability configuration
 
@@ -216,15 +216,16 @@ by name in the gateway's namespace.
 - `endpoint` is required, with a port in the range 1–65535.
 - A configured `endpoint.tls` block requires `certificateRef`, resolving in the
   gateway's namespace.
-- Each `governance.authentication` entry uses a `type` discriminator matching a
-  Tenant `authorizedIdentities` entry. A subset of authorized types is allowed.
+- Each inbound authentication entry, including MCP defaults and publication
+  overrides, must match a type in the Tenant's `authorizedIdentities`. A subset
+  is allowed; listing a type does not enable it.
 - Tenant identity constraints validate type membership only; provider properties
   such as `issuerURL` are not checked against Tenant constraints in v1alpha1.
 
 ### Example
 
-This gateway serves Chat Completions, Responses and MCP through one TLS endpoint
-on port 8443. Its gateway authentication configuration applies to all three APIs.
+This gateway serves Chat Completions, Responses, and MCP through one TLS
+endpoint on port 8443. It configures MCP caller authentication separately.
 
 ```yaml
 apiVersion: aigateway.praxis.io/v1alpha1
@@ -248,7 +249,12 @@ spec:
       conversationState:
         secretRef:
           name: responses-state
-  mcp: {}
+  mcp:
+    governance:
+      authentication:
+        - type: OIDC
+          issuerURL: https://sso.example.com
+          audiences: [team-alpha-mcp]
   governance:
     authentication: #gateway access auth not gateway administration auth
       - type: OIDC
@@ -262,7 +268,7 @@ spec:
             name: consumer-keys
             key: keys.yaml
         refreshSeconds: 5
-        maxStalenessSeconds: 30    
+        maxStalenessSeconds: 30
 ```
 
 The TLS certificate Secret `gateway-tls` and storage connection Secret
@@ -663,8 +669,11 @@ otherwise ready. The `MCPPublication` whose creation or update introduced the co
 reports `Ready=False`, reason `Conflict`, with a message identifying the
 gateway, selector, and existing publication. `Ready=False` for the new
 generation does not mean that previously accepted configuration stopped
-serving. Reconciliation uses the last accepted configuration, not resource
-creation time. These conflicts are distinct from runtime tool-name conflicts.
+serving. If there is no accepted configuration for the disputed selectors,
+leave them unpublished and mark all conflicting publications `Ready=False`
+with reason `Conflict`. Reconciliation uses the last accepted configuration,
+not resource creation time. These conflicts are distinct from runtime
+tool-name conflicts.
 
 The selected providers contribute tools, prompts, and eligible resources without
 separate enablement flags. Prefixes apply to tool and prompt names and to the
@@ -688,20 +697,24 @@ catalog conflicts do not change readiness.
 
 ### Authentication and authorization
 
-For inbound authentication and authorization, an MCPPublication inherits each policy from
-`AIGateway.spec.mcp.governance` unless it supplies a replacement for that
-policy. An omitted or empty governance block inherits both. Replacements do
-not merge rules. Reuse OIDC and API-key verification. Serve one unauthenticated
-OAuth protected-resource metadata document for the public MCP URL. It lists
-the authorization servers configured by all effective policies on that URL,
+For inbound authentication and authorization, an MCPPublication inherits each
+policy from `AIGateway.spec.mcp.governance` unless it supplies a replacement for
+that policy. An omitted or empty governance block inherits both. Replacements
+do not merge rules. If neither level configures authentication, MCP requests
+are not authenticated. Flows that depend on a verified caller, such as
+per-user discovery, still require one and cannot proceed anonymously.
+
+Reuse OIDC and API-key verification. Serve one unauthenticated OAuth
+protected-resource metadata document for the public MCP URL. It lists the
+authorization servers configured by all effective policies on that URL,
 requires no virtual-server header, and is omitted if no aggregate uses OAuth.
 
 Pass native PPE authorization policy through without adding MCP-specific roles
 or authorization rules. Filter each list and independently check each tool call,
 prompt retrieval, or resource read. Authorize calls before delegating
-credentials or dispatching upstream. The exact API representation of native
-policy and the Praxis list-policy hook are not finalized. See the
-[worked policy example](mcp.md#tool-authorization).
+credentials or dispatching upstream. Native policy belongs in governance.
+Applying policy to list candidates is Praxis runtime work, not a separate
+API field. See the [worked policy example](mcp.md#tool-authorization).
 
 ### Upstream authentication
 
@@ -712,9 +725,13 @@ caller-specific Vault lookup. Rules that vary by backend belong in native
 policy, not in per-provider API fields. Policy must receive a trusted backend
 identity from routing, not from a caller-supplied header. Verify both paths:
 
-- **`tools/call`:** Resolve the backend before call authorization and
-  credential selection. Verify that two backends can use different rules
-  and credentials, and that a denied call does not send an upstream request.
+- **`tools/call`:** The intended order is authenticate when configured, resolve
+  the backend, then authorize. Select credentials and dispatch only after
+  authorization. Praxis may instead classify and resolve the backend locally
+  first, then authenticate and authorize in one PPE filter. That earlier
+  resolution must not contact an upstream or delegate credentials. Verify
+  that two backends can use different rules and credentials, and that a
+  denied call sends no upstream request.
 - **Per-user `tools/list`:** Authenticate the caller before discovery. Each
   upstream fetch exposes its own target to policy before credential selection.
   Verify that two caller-scoped backends receive only the credentials selected

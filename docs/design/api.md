@@ -40,7 +40,7 @@ A small set of Kubernetes CRDs in group aigateway.praxis.io/v1alpha1 that let op
 
 ## 4. Personas and ownership (RBAC per layer)
 
-The AI-Gateway CRDs are split so these personas own disjoint resources:
+The AI Gateway design separates these operator responsibilities. The same resource can carry configuration for more than one persona; the API does not enforce field-level ownership.
 
 |Persona|Owns (creates/edits)|Never touches|
 |---|---|---|
@@ -221,11 +221,13 @@ spec:
     chatCompletions: {}
     responses: {}
     messages: {}                                      # broader proposal: Anthropic Messages → canonical Chat Completions
-  mcp: {}
+  mcp:
+    governance:
+      authentication: [ { type: OIDC, issuerURL: "https://sso.example.com", audiences: [team-alpha-mcp] } ]
   # proxyRef: { name: team-alpha-proxy }               # ESCAPE HATCH (facade): bring your own Proxy
 ```
 
-Gateway governance applies on the shared listener. `AIGateway.spec.mcp.governance` sets MCP authentication and authorization defaults, which an `MCPPublication` can override independently. Model and Agent governance add resource-specific controls. Each AIGateway owns one Proxy and can enable MCP on multiple paths on its shared listener.
+`AIGateway.spec.mcp.governance` sets MCP authentication and authorization defaults, which an `MCPPublication` can override independently. Without an effective MCP authentication policy, the gateway does not authenticate MCP requests. Model and Agent governance add resource-specific controls. Each AIGateway owns one Proxy and can enable MCP on multiple paths on its shared listener.
 
 `spec.endpoint` supplies the shared port and optional TLS configuration. After inheritance, the effective gateway configuration requires an endpoint with a port and at least one capability (`spec.inference` or `spec.mcp`). Omitting a capability disables it; `mcp: {}` enables MCP. Under `inference`, individual API stanzas such as `chatCompletions` and `responses` must be explicitly selected; an empty stanza selects that API, and an inference block with no selected API is invalid. Selected inference APIs and HTTP-based MCP share one listener, with generated request method/path dispatch. The broader proposal also illustrates `inference.messages`; its inclusion does not expand v1alpha1 scope. Non-canonical inference formats are normalised before governance (§2, principle #4).
 
@@ -368,7 +370,7 @@ spec:
 | MCP-2: Register and publish | Registering a provider exposes nothing. Creating an `MCPPublication` with a nonempty list of providers in its namespace and Tenant publishes one aggregate on eligible gateways. Deleting it withdraws that aggregate without deleting providers. | The controller renders config and reports readiness. It excludes `spec.proxyRef` gateways from automatic publication and readiness accounting. |
 | MCP-3: Discover and route tools | A client lists and invokes tools from several backends. Optional per-entry prefixes disambiguate public names. Healthy backends remain available when another fails discovery. | Praxis discovers and caches on demand, consumes upstream pages, and routes by exact public name in the applicable catalog. For shared name conflicts, the earlier backend in generated config order keeps the name and the later backend's conflicting listing is excluded. [Refresh coalescing](https://github.com/praxis-proxy/ai/issues/2262), [cached refresh behavior](https://github.com/praxis-proxy/ai/issues/2332), and [broker verification](https://github.com/praxis-proxy/ai/issues/2331) are runtime work. Client-facing aggregate pagination is deferred. |
 | MCP-4: Authenticate callers | Clients authenticate with OIDC or an API key. One unauthenticated OAuth protected-resource metadata document per public MCP URL advertises all effective OAuth authorization servers, without requiring the virtual-server header. No document is needed if no aggregate uses OAuth. | The controller configures the existing verifiers and metadata response. This does not define a key issuance service. |
-| MCP-5: Authorize tools | Native PPE policy filters `tools/list` and independently authorizes `tools/call`. A caller cannot bypass authorization by guessing a hidden tool name. A newly issued JWT without the required role changes both outcomes. | Pass through native policy, without MCP-specific role or rule fields. The list policy hook remains [Praxis work](https://github.com/praxis-proxy/ai/issues/2328). |
+| MCP-5: Authorize tools | A tool the caller is not authorized to use is omitted from `tools/list`. An explicit `tools/call` for that tool is denied, even if the caller knows its name. | The controller passes native PPE policy through from `governance`. Applying that policy to list entries is [Praxis runtime work](https://github.com/praxis-proxy/ai/issues/2328). |
 | MCP-6: Separate upstream credentials | Shared discovery can be anonymous or use a Secret-backed key or OAuth client credentials. Tool calls can use a separate static key, RFC 8693 exchange, or a caller-specific Vault credential. Failed delegation blocks the call without fallback. | Configure shared discovery on `MCPProvider` and delegation in `MCPPublication` governance. Reuse PPE. [Credential verification](https://github.com/praxis-proxy/ai/issues/2333) includes private-CA trust for backends and token endpoints; a unified CA field is not assumed. |
 | MCP-7: Discover per-user tools | The gateway merges caller-specific tools with shared results. It caches per-user results by backend and caller credential scope, without sharing them across scopes. Use exchange or explicit passthrough for upstream listing and calls. | [Praxis per-user discovery](https://github.com/praxis-proxy/ai/issues/2327) and [resource-usage benchmark](https://github.com/praxis-proxy/ai/issues/2342). Selecting per-user discovery alone does not enable passthrough. |
 | MCP-8: Select and curate virtual servers | An `MCPPublication` attaches to an enabled path and can match one exact request header name and value. All header-based matches on that path use the same header name. An unrecognized value does not fall back to the aggregate without a header match. Exact public-name allowlists curate tools and prompts independently of the provider list and caller permissions. | The controller renders path and header dispatch. Praxis applies catalog scope to listing and invocation. [Broker verification](https://github.com/praxis-proxy/ai/issues/2331) should exercise isolation. No resource allowlist or discovery-only view. |
@@ -383,9 +385,16 @@ The controller generates backend, routing, and policy configuration. The existin
 
 The API keeps three concerns separate. A platform operator enables paths and wires providers into aggregates through `AIGateway.spec.mcp.paths`, `MCPPublication.spec.match`, and `MCPPublication.spec.providers`. A catalog curator uses `MCPPublication.spec.catalog` to reduce the tools and prompts presented to clients without changing backend wiring. A security operator manages authentication and authorization through `AIGateway.spec.mcp.governance` and `MCPPublication.spec.governance`. Catalog selection cannot grant access; governance cannot make excluded capabilities callable. These responsibilities can belong to different people. Separate fields do not imply separate Kubernetes write permissions.
 
-**Selector conflicts:** Duplicate headerless selectors, duplicate path/name/value selectors, and mixed selector header names on one path are configuration conflicts. Keep the last valid data-plane configuration for the affected selectors. The existing accepted publication stays `Ready=True` if otherwise healthy. A new or updated `MCPPublication` that introduces a conflict reports `Ready=False`, reason `Conflict`, and its conflicting configuration is not applied. Creation time does not determine ownership.
+**Tool authorization:** The operator supplies native PPE policy under gateway MCP defaults or publication `governance`. There is no separate policy resource or MCP-specific role field. The exact YAML shape for supplying that config is an API detail. Applying the config to MCP requests is a separate runtime concern:
 
-**Backend identity in policy:** Native PPE policy must be able to use the trusted resolved backend for both stateless `tools/call` and each upstream fetch made for per-user `tools/list`. Resolve the call target before authorization and select credentials only after authorization. Authenticate the caller before any caller-scoped fetch and select credentials for each resolved target before dispatch. Verify the two paths end to end with distinct backend rules; see [credential verification](https://github.com/praxis-proxy/ai/issues/2333) and [per-user discovery](https://github.com/praxis-proxy/ai/issues/2327). The policy attribute and runtime wiring remain open.
+- **`tools/call`** names one tool. Praxis resolves it and PPE checks whether the caller can invoke it. For example, if `old_things_search` requires `legacy-reader`, a caller without that role is denied before any upstream request or credential delegation.
+- **`tools/list`** names no tool. The broker assembles the candidate catalog. Praxis must provide PPE with the caller and each candidate's identity so the same rule can omit `old_things_search` from the response. This needs a runtime integration, not another API field. A list result never substitutes for the call-time check.
+
+Tool authorization answers whether the caller may use the public tool. Backend identity also lets policy select the right upstream credential, including for per-user discovery when there is no tool name in the request.
+
+**Selector conflicts:** Duplicate headerless selectors, duplicate path/name/value selectors, and mixed selector header names on one path are configuration conflicts. Keep the last valid data-plane configuration for the affected selectors. The existing accepted publication stays `Ready=True` if otherwise ready. A new or updated `MCPPublication` that introduces a conflict reports `Ready=False`, reason `Conflict`, and its conflicting configuration is not applied. If there is no accepted configuration, leave the disputed selectors unpublished and mark all conflicting publications `Ready=False`, reason `Conflict`. Creation time does not determine ownership.
+
+**Backend identity in policy:** The intended order for `tools/call` is authenticate the caller when configured, resolve the backend, then authorize the call before selecting upstream credentials or dispatching. Praxis may need to classify the request and resolve the backend locally before a single PPE filter runs authentication and authorization. This does not allow upstream discovery, credential delegation, or dispatch before the applicable checks. For per-user `tools/list`, authenticate before caller-scoped discovery and make each resolved target available to policy before selecting its credentials. Verify both paths end to end; see [credential verification](https://github.com/praxis-proxy/ai/issues/2333) and [per-user discovery](https://github.com/praxis-proxy/ai/issues/2327). The exact policy attribute and filter wiring remain open.
 
 **Token passthrough:** The [MCP security guidance](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices#token-passthrough) calls token passthrough an anti-pattern. Its example concerns a server forwarding to the downstream API its tools control. Here, the token crosses from the aggregating gateway to the MCP server that owns the user's catalog. That difference does not remove audience, replay, or exposure risks. Review which components receive tokens and which trust boundaries they cross. Prefer exchange; enable passthrough only for a configured backend when the issuer intentionally issues a token valid for both resources and each validates it. Never forward a gateway-only token or fall back to passthrough.
 
@@ -405,7 +414,7 @@ Run 1's standalone, attached policy kinds are gone. Governance is expressed as i
 
 - Reuse = put the common governance in a *Config and point baseRef at it. A set field on the instance overrides the inherited value (one rule, no merge grammar).
     
-- Scope follows the resource. A block on AIGatewayConfig/AIGateway is gateway-wide and scoped to its tenant. A block on Model or MCP governs that publication. Tenant-wide identity authorization and revocation live on the Tenant as `authorizedIdentities` and `revocation`. No targetRef is needed.
+- Scope follows the resource. A block on AIGatewayConfig/AIGateway is gateway-wide and scoped to its tenant; MCP caller authentication and authorization use the MCP capability defaults and publication overrides. A block on Model or MCPPublication governs that publication. Tenant-wide identity authorization and revocation live on the Tenant as `authorizedIdentities` and `revocation`. No targetRef is needed.
     
 - Exotic cases = extRef to a connector resource (GuardrailProvider, IdentitySource, custom PDP/extension) for things that do not fit the standard inline knobs, without widening the standard schema.
     
@@ -519,7 +528,7 @@ The AI-Gateway controller generates and owns core praxis.io/v1alpha1 resources: 
 |ModelProvider (backend)|load_balancer cluster + endpoints|praxis|
 |Model|model_to_provider (publishedName → cluster + target model) + canonical→provider format translation (after policy, e.g. openai_chat_completions_to_anthropic(_stream))|praxis-ai|
 |MCPProvider|MCP backend and discovery configuration; no client route|praxis-ai|
-|MCP / Agent|MCP tool publication and routing / A2A classify+route|praxis-ai|
+|MCPPublication / Agent|MCP capability publication and routing / A2A classify+route|praxis-ai|
 |`governance.authentication` / `governance.authorization.cel` / `governance.guardrails`|PPE APL document (authentication:/authorization:/assertions:) + policy filter|PPE|
 |governance.rateLimits.tokens (identity-keyed rules, tokenomics §6.1)|the PPE document backed by Limitador (distributed counters/windows/conditions; denomination, reserve/reconcile, weighting, estimation — no separate filter), reconciling against praxis-ai token-usage extraction; keys from PPE identity|PPE (Limitador) + praxis-ai (usage extraction)|
 |governance.rateLimits.requests|PPE document backed by Limitador (distributed counters)|PPE (Limitador)|
@@ -554,7 +563,7 @@ RHOAI/MaaS — business: entitlements, API-key lifecycle, billing, priority, das
         │  aiGatewayRef   ◄── suggested escape hatch (optional, mutually exclusive, non-breaking)
         ▼
 AI Gateway — tenant / model / provider / governance   (this proposal)
-   Tenant · AIGateway(+Config) · Model · ModelProvider · MCPProvider · MCP · Agent
+   Tenant · AIGateway(+Config) · Model · ModelProvider · MCPProvider · MCPPublication · Agent
         │  proxyRef   ◄── escape hatch (§8)
         ▼
 Core Praxis — proxy (filter chains inline)
@@ -608,7 +617,7 @@ Three layers, three owners:
 |Model/provider registration & routing|—|✅ Model/ModelProvider|body-based route + translate|
 |Auth / guardrails / rate-limit / observability intent|sets plan intent|✅ inline governance + baseRef/extRef|PPE/filters enforce|
 |Credential brokering & caller revocation|owns the secret source|✅ ModelProvider.credentials / Tenant.revocation|broker + inject + revoke-check|
-|MCP / A2A exposure & governance|—|✅ MCP / Agent|classify+route|
+|MCP / A2A exposure & governance|—|✅ MCPPublication / Agent|classify+route|
 |Usage metering (raw signal)|consumes for billing|✅ governance.observability emits|token counting|
 |Listeners / routes / filters / clusters|—|generates & owns via facade|✅ owns (Proxy, filter chains inline)|
 |APL / PPE documents|—|generates|✅ executes|

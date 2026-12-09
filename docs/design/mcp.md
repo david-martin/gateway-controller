@@ -190,14 +190,15 @@ rules, not fields on `providers` entries.
 
 ## Tool calls to `old-things`
 
-1. The client sends `tools/call` for `old_things_search` to `/mcpstuff` with its OIDC bearer token. The gateway authenticates the client and applies any configured tool authorization.
-2. The gateway resolves `search` to `old-things`. Its rule injects `X-Tool-Call-Key` from `old-things-calls`. It sends neither the caller's OIDC token nor `X-Discovery-Key`.
+1. The client sends `tools/call` for `old_things_search` to `/mcpstuff` with its OIDC bearer token. The gateway authenticates the caller.
+2. The gateway resolves `old_things_search` to `search` on `old-things`, then authorizes the resolved call.
+3. Only after authorization does the gateway inject `X-Tool-Call-Key` from `old-things-calls` and send the call. It sends neither the caller's OIDC token nor `X-Discovery-Key`.
 
 The call uses **credential substitution**, not per-user token exchange. Every authorized caller uses the same backend API key.
 
 ## Tool calls to `new-things`
 
-1. The client sends `tools/call` for `new_things_search` to the same gateway endpoint. The gateway authenticates the client with OIDC and applies any configured tool authorization.
+1. The client sends `tools/call` for `new_things_search` to the same gateway endpoint. The gateway authenticates the caller with OIDC.
 2. After resolving and authorizing the call to `new-things`, the gateway sends the caller's access token as the `subject_token` to the [RFC 8693 exchange endpoint](https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1). It uses the configured exchange client and `new-things-exchange` Secret, and requests a token for `https://new-things.example.com/mcp`. The issuer must permit that exchange.
 3. The gateway sends `tools/call` for `search` with the exchanged bearer token. It sends neither the original caller token nor the broker's discovery token. If exchange fails, the call fails without fallback. The shared catalog still comes from broker discovery.
 
@@ -213,10 +214,15 @@ Passthrough is an explicit opt-in. Review which components receive the token and
 
 ## Tool authorization
 
-This native Praxis policy fragment illustrates call authorization, not the
-unfinalized attachment format for `MCPPublication` governance. The gateway uses its
-generated JWT authentication configuration and the [Keycloak claim mapper](https://github.com/praxis-proxy/policy/blob/main/crates/builtins/src/plugins/identity_jwt/presets/keycloak.json)
+This native Praxis policy fragment illustrates call authorization. The
+gateway uses its generated JWT authentication configuration and the
+[Keycloak claim mapper](https://github.com/praxis-proxy/policy/blob/main/crates/builtins/src/plugins/identity_jwt/presets/keycloak.json)
 to populate `subject.roles` from the verified token's `realm_access.roles` claim.
+
+The call flows show the intended order. Praxis may need to classify and
+resolve the backend locally first, then authenticate and authorize in one
+PPE filter instead of putting separate policy filters around the MCP filter.
+Local resolution does not send an upstream request or delegate credentials.
 
 ```yaml
 routes:
