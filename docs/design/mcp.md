@@ -101,7 +101,7 @@ spec:
     mode: PerUser
 ---
 apiVersion: aigateway.praxis.io/v1alpha1
-kind: MCP
+kind: MCPPublication
 metadata:
   name: things
   namespace: things
@@ -118,7 +118,7 @@ spec:
       prefix: peruser_things_
 ---
 apiVersion: aigateway.praxis.io/v1alpha1
-kind: MCP
+kind: MCPPublication
 metadata:
   name: legacy
   namespace: things
@@ -131,7 +131,7 @@ spec:
       prefix: old_things_
 ---
 apiVersion: aigateway.praxis.io/v1alpha1
-kind: MCP
+kind: MCPPublication
 metadata:
   name: legacy-search
   namespace: things
@@ -181,7 +181,7 @@ permitted by policy. The prompt allowlist follows the same rule.
 
 ## Upstream credential rules
 
-Attach native delegation policy at the `MCP` aggregate. `things` needs the
+Attach native delegation policy to each `MCPPublication`. `things` needs the
 three backend rules below; `legacy` and `legacy-search` need only the
 `old-things` rule. Match on the trusted resolved backend, not a client-supplied
 header. Whether PPE exposes that backend to CEL at each policy decision point,
@@ -214,7 +214,7 @@ Passthrough is an explicit opt-in. Review which components receive the token and
 ## Tool authorization
 
 This native Praxis policy fragment illustrates call authorization, not the
-unfinalized attachment format for `MCP` governance. The gateway uses its
+unfinalized attachment format for `MCPPublication` governance. The gateway uses its
 generated JWT authentication configuration and the [Keycloak claim mapper](https://github.com/praxis-proxy/policy/blob/main/crates/builtins/src/plugins/identity_jwt/presets/keycloak.json)
 to populate `subject.roles` from the verified token's `realm_access.roles` claim.
 

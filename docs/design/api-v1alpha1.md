@@ -25,7 +25,7 @@ recreating the resource. This preserves its isolation and authorization basis.
 
 ## Status and readiness
 
-Tenant, AIGateway, ModelProvider, Model, MCPProvider, and MCP expose one condition type in v1alpha1:
+Tenant, AIGateway, ModelProvider, Model, MCPProvider, and MCPPublication expose one condition type in v1alpha1:
 `Ready`. The controller writes `status.conditions` through the status subresource.
 Conditions use the standard Kubernetes
 [`metav1.Condition`](https://github.com/kubernetes/apimachinery/blob/master/pkg/apis/meta/v1/types.go)
@@ -53,14 +53,14 @@ readiness for the current specification.
 | AIGateway | Its Tenant is ready, gateway configuration and required references are valid, the generated configuration is applied, and the backing runtime reports ready for that configuration. |
 | ModelProvider | Its Tenant is ready, its format and connection target are valid, any Service reference resolves, and configured credential references and Secret keys resolve and are authorized. |
 | Model | Its Tenant and referenced ModelProviders are ready, its configuration is valid, it wins any published-name conflict, and it is configured on every inference-enabled gateway belonging to its Tenant, each of which must be ready. |
-| MCPProvider | Required references resolve and the controller can generate valid backend and discovery settings. It has rendered the settings needed on eligible gateways, if any. No MCP publication is required. |
-| MCP | All provider references resolve to ready MCPProviders in the same namespace and Tenant, the aggregate is valid, and the controller has written it into the Praxis configuration for every eligible gateway. At least one eligible gateway is required. |
+| MCPProvider | Required references resolve and the controller can generate valid backend and discovery settings. It has rendered the settings needed on eligible gateways, if any. No publication is required. |
+| MCPPublication | All provider references resolve to ready MCPProviders in the same namespace and Tenant, the aggregate is valid, and the controller has written it into the Praxis configuration for every eligible gateway. At least one eligible gateway is required. |
 
 A Model with no inference-enabled gateways has `Ready=False`, reason
 `DependencyNotReady`, and a message explaining why. Tenant and ModelProvider
 readiness require no consumers.
 
-An eligible gateway is an MCP-enabled AIGateway in the Tenant whose Proxy the controller manages. For an MCP publication, the gateway must also enable its match path. If no gateway is eligible for that publication, the MCP reports `Ready=False` with reason `DependencyNotReady`. For both MCP resources, `Ready=True` confirms configuration only. It does not confirm that Praxis loaded the files, that the backend is reachable, or that a request succeeded.
+An eligible gateway is an MCP-enabled AIGateway in the Tenant whose Proxy the controller manages. For an MCPPublication, the gateway must also enable its match path. If no gateway is eligible, the publication reports `Ready=False` with reason `DependencyNotReady`. For MCPProvider and MCPPublication, `Ready=True` confirms configuration only. It does not confirm that Praxis loaded the files, that the backend is reachable, or that a request succeeded.
 
 ### Example
 
@@ -172,7 +172,7 @@ inference and MCP capabilities, and governance directly on the resource in v1alp
 | `governance` | Inline governance: authentication identities and guardrails applied on the shared listener. |
 
 Gateway governance applies on the shared listener. `mcp.governance` sets MCP
-defaults; an [MCP](#mcp) can override authentication and authorization
+defaults; an [MCPPublication](#mcppublication) can override authentication and authorization
 independently. This does not add capability-specific governance for inference.
 
 ### Capability configuration
@@ -184,7 +184,7 @@ TLS certificate Secret in the gateway's namespace.
 `spec.inference` and `spec.mcp` select capabilities served through that endpoint.
 At least one must be configured; omission disables that capability. An empty
 `mcp: {}` stanza enables stateless MCP at `/mcp`. Set `spec.mcp.paths` to enable
-different or additional paths. An `MCP` can attach only to an enabled path.
+different or additional paths. An `MCPPublication` can attach only to an enabled path.
 Backend endpoints are independent of these paths.
 
 Under `inference`, `chatCompletions` and `responses` are named API configuration
@@ -556,7 +556,7 @@ catalog and creates no client route.
 | --- | --- |
 | `tenantRef` | Required, immutable reference to the owning Tenant. |
 | Backend endpoint | Address of the MCP server. The provider owner may change it without replacing publications. |
-| Discovery mode | The provider owner chooses broker discovery or per-user discovery. An MCP publication cannot override this choice. |
+| Discovery mode | The provider owner chooses broker discovery or per-user discovery. An MCPPublication cannot override this choice. |
 | Discovery credential | Optional for shared discovery. Omit it for anonymous discovery when supported by the backend, or configure a Secret-backed API key or OAuth client credentials. Per-user discovery does not use a shared credential. |
 
 ### Discovery and credentials
@@ -574,7 +574,7 @@ shared catalogs. Authenticate the caller before caller-scoped discovery.
 
 - `tenantRef` resolves in the provider's namespace. A configured discovery
   Secret must resolve there and be authorized for use by the Tenant.
-- A provider can be ready before any MCP or MCP-enabled gateway exists. When
+- A provider can be ready before any MCPPublication or MCP-enabled gateway exists. When
   a gateway becomes eligible, the controller writes its backend settings there.
 - A missing referenced Secret blocks readiness. A runtime discovery failure
   does not: [readiness](#readiness-by-resource) describes configuration, not
@@ -604,11 +604,11 @@ spec:
 - Publishing capabilities, assigning public name prefixes, or granting client
   access through MCPProvider.
 
-## MCP
+## MCPPublication
 
 ### Definition
 
-An MCP publishes one aggregate from a nonempty list of MCPProviders.
+An MCPPublication publishes one aggregate from a nonempty list of MCPProviders.
 `match` attaches it to a gateway path, optionally with a single header match.
 `catalog` curates the result independently of backend wiring and governance.
 
@@ -626,7 +626,7 @@ An MCP publishes one aggregate from a nonempty list of MCPProviders.
 
 ### Namespace, validation and publication
 
-Like Model, MCP references its Tenant rather than a gateway. The controller
+Like Model, MCPPublication references its Tenant rather than a gateway. The controller
 publishes it to the Tenant's MCP-enabled gateways that enable its match path
 and have controller-managed Proxies. It leaves external `spec.proxyRef` Proxies
 untouched and excludes them from publication readiness.
@@ -635,12 +635,12 @@ If any referenced provider is missing or not ready, or if there are no eligible
 gateways, the aggregate stays unpublished with `Ready=False`, reason
 `DependencyNotReady`, and a message identifying the dependency. A per-user
 entry without a prefix is invalid and the aggregate is not published. Provider
-and gateway changes trigger reconciliation without reapplying the MCP.
+and gateway changes trigger reconciliation without reapplying the publication.
 
 If the controller can configure only some eligible gateways, it keeps the
 successful configurations and reports `Ready=False` with the remaining
-gateways. Deleting an MCP withdraws only its aggregate. Deleting a referenced
-provider also withdraws the affected aggregate but leaves the MCP resource.
+gateways. Deleting an MCPPublication withdraws only its aggregate. Deleting a
+referenced provider also withdraws the affected aggregate but leaves the MCPPublication.
 Withdrawal takes effect when Praxis loads the updated configuration.
 
 ### Virtual-server selection and catalog
@@ -659,7 +659,7 @@ mixed selector header names on the same enabled path are configuration
 conflicts. The controller keeps the last valid data-plane configuration for
 the affected selectors and does not apply the new or changed conflicting
 configuration. The existing accepted publication remains `Ready=True` if
-otherwise ready. The `MCP` whose creation or update introduced the conflict
+otherwise ready. The `MCPPublication` whose creation or update introduced the conflict
 reports `Ready=False`, reason `Conflict`, with a message identifying the
 gateway, selector, and existing publication. `Ready=False` for the new
 generation does not mean that previously accepted configuration stopped
@@ -688,7 +688,7 @@ catalog conflicts do not change readiness.
 
 ### Authentication and authorization
 
-For inbound authentication and authorization, an MCP inherits each policy from
+For inbound authentication and authorization, an MCPPublication inherits each policy from
 `AIGateway.spec.mcp.governance` unless it supplies a replacement for that
 policy. An omitted or empty governance block inherits both. Replacements do
 not merge rules. Reuse OIDC and API-key verification. Serve one unauthenticated
@@ -705,7 +705,7 @@ policy and the Praxis list-policy hook are not finalized. See the
 
 ### Upstream authentication
 
-Configure upstream delegation in aggregate-level `MCP` governance, separately
+Configure upstream delegation in `MCPPublication` governance, separately
 from inbound authentication and from the provider's shared discovery credentials.
 Call credentials can use a Secret-backed key, RFC 8693 exchange, or a
 caller-specific Vault lookup. Rules that vary by backend belong in native
@@ -736,7 +736,7 @@ an authorized caller sees `finance_search` on the gateway's MCP endpoint (`/mcp`
 
 ```yaml
 apiVersion: aigateway.praxis.io/v1alpha1
-kind: MCP
+kind: MCPPublication
 metadata:
   name: finance
   namespace: team-alpha
@@ -753,7 +753,7 @@ See the [worked MCP aggregation example](mcp.md) for the full Tenant and gateway
 
 ### Out of scope
 
-- A client URL per backend, per-`MCP` hostname, arbitrary match expressions,
+- A client URL per backend, per-publication hostname, arbitrary match expressions,
   or a gateway selector on the publication.
 - Resource catalog allowlists or discovery-only views that hide capabilities
   from lists but leave them callable.
