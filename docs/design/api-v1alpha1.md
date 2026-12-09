@@ -675,6 +675,11 @@ with reason `Conflict`. Reconciliation uses the last accepted configuration,
 not resource creation time. These conflicts are distinct from runtime
 tool-name conflicts.
 
+After a restart, if the controller cannot establish which conflicting
+configuration was accepted, the affected publications report `Ready=False`
+with reason `Conflict`. The controller does not select a winner or replace
+the last valid data-plane configuration. Praxis may still serve that configuration.
+
 The selected providers contribute tools, prompts, and eligible resources without
 separate enablement flags. Prefixes apply to tool and prompt names and to the
 URI authority of `ui://` resources. Other resource schemes and `ui://` resources
@@ -716,6 +721,12 @@ credentials or dispatching upstream. Native policy belongs in governance.
 Applying policy to list candidates is Praxis runtime work, not a separate
 API field. See the [worked policy example](mcp.md#tool-authorization).
 
+The YAML shape for supplying native policy is provisional. The
+[controller prototype](api.md#55-mcp-publication-and-agent-routing-uc6)
+will verify that gateway defaults, publication overrides, and distinct
+upstream credentials for backends in one publication can generate
+configuration that Praxis accepts.
+
 ### Upstream authentication
 
 Configure upstream delegation in `MCPPublication` governance, separately
@@ -737,7 +748,9 @@ identity from routing, not from a caller-supplied header. Verify both paths:
   Verify that two caller-scoped backends receive only the credentials selected
   for their respective targets.
 
-The exact policy attribute and wiring are open.
+The exact policy attribute and wiring are open. Verify both paths by running
+the controller-generated configuration in Praxis; loading the configuration
+alone does not prove that PPE receives the target before each decision.
 
 For per-user discovery use exchange or explicit passthrough for upstream
 `tools/list` and `tools/call`. Enable passthrough only for the intended backend.
