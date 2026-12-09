@@ -1,15 +1,16 @@
 # Worked example: Aggregate three MCP servers
 
-One `AIGateway` exposes `old-things`, `new-things`, and `peruser-things` through
-one default `MCP` aggregate at `https://things.example.com:8443/mcpstuff`. A
-second `MCP`, selected by header at the same URL, exposes only `old-things`.
+One `AIGateway` enables `/mcpstuff` and `/mcp/legacy` on
+`https://things.example.com:8443`. The default aggregate at `/mcpstuff`
+combines `old-things`, `new-things`, and `peruser-things`. A second aggregate
+serves `old-things` at `/mcp/legacy`. A header-selected virtual aggregate at
+`/mcpstuff` curates a tool and a prompt from `old-things`.
 
-This example is illustrative, not apply-ready. It sets
-[`spec.mcp.path`](api-v1alpha1.md#capability-configuration) to `/mcpstuff`
-instead of `/mcp`. The header match and discovery credential field shapes are
-illustrative. Backend endpoints remain unchanged. Native policy attachment
-and the resolved backend attribute are open, so upstream delegation is
-described below rather than shown as runnable policy.
+This example is illustrative, not apply-ready. The
+[enabled gateway paths](api-v1alpha1.md#capability-configuration) do not
+change any backend endpoint. Native policy attachment and the resolved
+backend attribute are open, so upstream delegation is described below rather
+than shown as runnable policy.
 
 ## Configuration
 
@@ -50,7 +51,7 @@ spec:
     tls:
       certificateRef: { name: things-gateway-tls }
   mcp:
-    path: /mcpstuff
+    paths: [/mcpstuff, /mcp/legacy]
     governance:
       authentication:
         - type: OIDC
@@ -106,6 +107,8 @@ metadata:
   namespace: things
 spec:
   tenantRef: { name: things }
+  match:
+    path: /mcpstuff
   providers:
     - providerRef: { name: old-things }
       prefix: old_things_
@@ -121,11 +124,30 @@ metadata:
   namespace: things
 spec:
   tenantRef: { name: things }
-  virtualServer:
-    headerValue: things/legacy
+  match:
+    path: /mcp/legacy
   providers:
     - providerRef: { name: old-things }
       prefix: old_things_
+---
+apiVersion: aigateway.praxis.io/v1alpha1
+kind: MCP
+metadata:
+  name: legacy-search
+  namespace: things
+spec:
+  tenantRef: { name: things }
+  match:
+    path: /mcpstuff
+    header:
+      name: X-Mcp-Virtualserver
+      value: things/legacy-search
+  providers:
+    - providerRef: { name: old-things }
+      prefix: old_things_
+  catalog:
+    tools: [old_things_search]
+    prompts: [old_things_search_help]
 ```
 
 ## Shared discovery and client listing
@@ -142,17 +164,25 @@ spec:
    list through policy. If all three return `search`, their public names are
    `old_things_search`, `new_things_search`, and `peruser_things_search`.
 
-With no virtual-server header the request selects `things`. With
-`X-Mcp-Virtualserver: things/legacy` it selects `legacy`, which inherits the
-gateway's OIDC configuration and only lists and routes `old-things` capabilities.
-An unknown header value fails without falling back. Both aggregates share the
-public URL and its unauthenticated OAuth metadata at
-`/.well-known/oauth-protected-resource/mcpstuff`.
+On `/mcpstuff`, a headerless request selects `things`.
+`X-Mcp-Virtualserver: things/legacy-search` selects the curated aggregate on
+that same path. A headerless request on `/mcp/legacy` selects `legacy`.
+An unknown `X-Mcp-Virtualserver` value on `/mcpstuff` fails without falling
+back. `/mcp/legacy` has no header matcher, so headers do not affect its
+selection. Both paths inherit gateway OIDC governance and have their own
+unauthenticated OAuth metadata documents.
+
+For `legacy-search`, other tools and prompts remain unavailable for both
+listing and invocation, even if the caller would otherwise be authorized.
+The allowlists do not affect resources from `old-things`, which remain
+subject to resource eligibility and policy. Setting `catalog.tools: []`
+would expose no tools; omitting it would expose all discovered tools
+permitted by policy. The prompt allowlist follows the same rule.
 
 ## Upstream credential rules
 
-Attach native delegation policy at the `MCP` aggregate. The default aggregate
-needs the three backend rules below; the `legacy` aggregate needs only the
+Attach native delegation policy at the `MCP` aggregate. `things` needs the
+three backend rules below; `legacy` and `legacy-search` need only the
 `old-things` rule. Match on the trusted resolved backend, not a client-supplied
 header. Whether PPE exposes that backend to CEL at each policy decision point,
 and the exact attribute to use, still needs verification. These are policy

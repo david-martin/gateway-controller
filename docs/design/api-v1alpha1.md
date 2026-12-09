@@ -60,7 +60,7 @@ A Model with no inference-enabled gateways has `Ready=False`, reason
 `DependencyNotReady`, and a message explaining why. Tenant and ModelProvider
 readiness require no consumers.
 
-For MCP, an eligible gateway is an MCP-enabled AIGateway in the Tenant whose Proxy the controller manages. If none exists, the MCP reports `Ready=False` with reason `DependencyNotReady`. For both MCP resources, `Ready=True` confirms configuration only. It does not confirm that Praxis loaded the files, that the backend is reachable, or that a request succeeded.
+An eligible gateway is an MCP-enabled AIGateway in the Tenant whose Proxy the controller manages. For an MCP publication, the gateway must also enable its match path. If no gateway is eligible for that publication, the MCP reports `Ready=False` with reason `DependencyNotReady`. For both MCP resources, `Ready=True` confirms configuration only. It does not confirm that Praxis loaded the files, that the backend is reachable, or that a request succeeded.
 
 ### Example
 
@@ -167,7 +167,7 @@ inference and MCP capabilities, and governance directly on the resource in v1alp
 | `endpoint` | Shared gateway exposure settings: port and optional TLS certificate reference. |
 | `inference` | Optional inference capability with explicitly selected inference APIs. |
 | `mcp` | Optional MCP capability; `mcp: {}` enables MCP at `/mcp`. |
-| `mcp.path` | Public MCP path on the shared listener. Defaults to `/mcp` when omitted. |
+| `mcp.paths` | Nonempty list of exact public MCP paths on the shared listener. Defaults to `[/mcp]` when omitted. |
 | `mcp.governance` | Optional default inbound authentication and authorization for MCP aggregates. |
 | `governance` | Inline governance: authentication identities and guardrails applied on the shared listener. |
 
@@ -183,9 +183,9 @@ TLS certificate Secret in the gateway's namespace.
 
 `spec.inference` and `spec.mcp` select capabilities served through that endpoint.
 At least one must be configured; omission disables that capability. An empty
-`mcp: {}` stanza enables stateless MCP at `/mcp`. Set `spec.mcp.path` to change
-the path for all MCP operations and aggregates on this gateway. An `MCP` cannot
-override the path. Backend endpoints are independent of this path.
+`mcp: {}` stanza enables stateless MCP at `/mcp`. Set `spec.mcp.paths` to enable
+different or additional paths. An `MCP` can attach only to an enabled path.
+Backend endpoints are independent of these paths.
 
 Under `inference`, `chatCompletions` and `responses` are named API configuration
 stanzas. Omission disables that API; an empty stanza selects it without
@@ -210,8 +210,9 @@ by name in the gateway's namespace.
   in the gateway's namespace.
 - At least one of `inference` or `mcp` must be configured. An `inference` block
   must select at least one supported API.
-- When specified, `mcp.path` must be an absolute path without a query or
-  fragment and must not conflict with another enabled API route on the listener.
+- When specified, `mcp.paths` must contain distinct absolute paths without
+  queries or fragments. No path may conflict with another enabled API route
+  on the listener.
 - `endpoint` is required, with a port in the range 1–65535.
 - A configured `endpoint.tls` block requires `certificateRef`, resolving in the
   gateway's namespace.
@@ -607,9 +608,9 @@ spec:
 
 ### Definition
 
-An MCP publishes one aggregate from a nonempty list of MCPProviders. All
-aggregates on a gateway use its configured MCP path. The optional virtual-server
-header match selects an aggregate, not an individual provider.
+An MCP publishes one aggregate from a nonempty list of MCPProviders.
+`match` attaches it to a gateway path, optionally with a single header match.
+`catalog` curates the result independently of backend wiring and governance.
 
 | Field | Purpose |
 | --- | --- |
@@ -617,15 +618,18 @@ header match selects an aggregate, not an individual provider.
 | `providers` | Required, nonempty list of upstream provider mappings. |
 | `providers[].providerRef` | Required reference to an MCPProvider in the same namespace and Tenant. |
 | `providers[].prefix` | Public name prefix for this provider within the aggregate. Optional for shared tool discovery, nonempty for per-user tool discovery and for `ui://` resource federation. |
-| Virtual-server header match | Optional match on the virtual-server header. Omit it for the default aggregate, which serves requests without the header. The field shape is illustrative. |
+| `match.path` | Exact public path to attach to. Defaults to `/mcp`. Only gateways that enable this path publish the aggregate. |
+| `match.header` | Optional single exact match with required `name` and `value`. Omit to select requests without that path's selector header. |
+| `catalog.tools` | Optional allowlist of exact public tool names. Omit for all discovered tools; `[]` exposes none. |
+| `catalog.prompts` | Optional allowlist of exact public prompt names. Omit for all discovered prompts; `[]` exposes none. |
 | `governance` | Optional aggregate-level policy. It can override the gateway's MCP inbound authentication and authorization independently and configure upstream delegation. No governance fields on individual provider mappings. |
 
 ### Namespace, validation and publication
 
 Like Model, MCP references its Tenant rather than a gateway. The controller
-publishes it to the Tenant's MCP-enabled gateways with controller-managed
-Proxies. It leaves external `spec.proxyRef` Proxies untouched and excludes them
-from publication readiness.
+publishes it to the Tenant's MCP-enabled gateways that enable its match path
+and have controller-managed Proxies. It leaves external `spec.proxyRef` Proxies
+untouched and excludes them from publication readiness.
 
 If any referenced provider is missing or not ready, or if there are no eligible
 gateways, the aggregate stays unpublished with `Ready=False`, reason
@@ -641,21 +645,40 @@ Withdrawal takes effect when Praxis loads the updated configuration.
 
 ### Virtual-server selection and catalog
 
-Requests with no virtual-server header select the default aggregate, if one
-exists. A supplied header must match a virtual server; an unknown value fails
-without falling back to the default. Listing, calling, and retrieving
-capabilities use the same selection. Providers outside the selected aggregate
-are neither listed nor routable there.
+The request must match the exact path and, if specified, the header value.
+Header names are case-insensitive; values are matched exactly. All
+header-based matches on an enabled path must use the same header name.
+A request without that selector header uses the aggregate with no header
+match, if present. A request with an unknown value or multiple values for
+that selector header fails without falling back. Other headers do not
+affect aggregate selection. Use the same selection for lists, calls, and
+retrieval. Providers outside the selected aggregate are not routable there.
 
-More than one default aggregate or overlapping header matches on an eligible
-gateway are configuration conflicts. How conflicts are resolved and reported
-is open. This is distinct from runtime tool-name conflicts.
+Duplicate headerless selectors, duplicate path/name/value selectors, and
+mixed selector header names on the same enabled path are configuration
+conflicts. The controller keeps the last valid data-plane configuration for
+the affected selectors and does not apply the new or changed conflicting
+configuration. The existing accepted publication remains `Ready=True` if
+otherwise ready. The `MCP` whose creation or update introduced the conflict
+reports `Ready=False`, reason `Conflict`, with a message identifying the
+gateway, selector, and existing publication. `Ready=False` for the new
+generation does not mean that previously accepted configuration stopped
+serving. Reconciliation uses the last accepted configuration, not resource
+creation time. These conflicts are distinct from runtime tool-name conflicts.
 
 The selected providers contribute tools, prompts, and eligible resources without
 separate enablement flags. Prefixes apply to tool and prompt names and to the
 URI authority of `ui://` resources. Other resource schemes and `ui://` resources
 without a prefix are not federated. Praxis reverses the public name or URI
 mapping on dispatch and rewrites matching resource references in tool results.
+
+Catalog allowlists use names after prefixing. A configured name need not
+exist at admission: it becomes available only when it is discovered in the
+selected aggregate and permitted by governance. Tool exclusions apply to
+both `tools/list` and `tools/call`; prompt exclusions apply to both
+`prompts/list` and `prompts/get`. There is no resource catalog allowlist.
+Resource eligibility follows the provider scope and `ui://` rules, and caller
+access follows governance.
 
 For shared tool-name conflicts, the earlier backend in generated config order
 keeps the name and the later backend's conflicting listing is excluded. The
@@ -686,10 +709,18 @@ Configure upstream delegation in aggregate-level `MCP` governance, separately
 from inbound authentication and from the provider's shared discovery credentials.
 Call credentials can use a Secret-backed key, RFC 8693 exchange, or a
 caller-specific Vault lookup. Rules that vary by backend belong in native
-policy, not in per-provider API fields. Verify that PPE exposes the trusted
-resolved backend to native policy before authorization and delegation,
-including the target of each caller-scoped discovery request. The exact
-policy attribute is open.
+policy, not in per-provider API fields. Policy must receive a trusted backend
+identity from routing, not from a caller-supplied header. Verify both paths:
+
+- **`tools/call`:** Resolve the backend before call authorization and
+  credential selection. Verify that two backends can use different rules
+  and credentials, and that a denied call does not send an upstream request.
+- **Per-user `tools/list`:** Authenticate the caller before discovery. Each
+  upstream fetch exposes its own target to policy before credential selection.
+  Verify that two caller-scoped backends receive only the credentials selected
+  for their respective targets.
+
+The exact policy attribute and wiring are open.
 
 For per-user discovery use exchange or explicit passthrough for upstream
 `tools/list` and `tools/call`. Enable passthrough only for the intended backend.
@@ -722,9 +753,10 @@ See the [worked MCP aggregation example](mcp.md) for the full Tenant and gateway
 
 ### Out of scope
 
-- A client URL per backend, per-`MCP` path or host, or gateway selector on the
-  publication.
-- Discovery-only views that hide tools from listing but leave them callable.
+- A client URL per backend, per-`MCP` hostname, arbitrary match expressions,
+  or a gateway selector on the publication.
+- Resource catalog allowlists or discovery-only views that hide capabilities
+  from lists but leave them callable.
 - Stateful MCP and managed inference tool calling.
 
 ## Agent
