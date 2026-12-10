@@ -26,9 +26,9 @@ mcpGovernance:
   toolRole: support-lead
 providers:
   - name: knowledge-base
-    endpoint: http://192.0.2.10:8080/mcp
+    endpoint: http://127.0.0.1:18081/mcp
   - name: service-desk
-    endpoint: http://192.0.2.11:8080/mcp
+    endpoint: http://127.0.0.1:18082/mcp
 publication:
   governance:
     audiences: [it-support-publication]
@@ -36,11 +36,11 @@ publication:
   providers:
     - providerRef: knowledge-base
       prefix: knowledge_
-      tool: search
+      callPolicyTool: knowledge_search
       fixtureCallKey: knowledge-call-fixture
     - providerRef: service-desk
       prefix: tickets_
-      tool: escalate
+      callPolicyTool: tickets_escalate
       exchange:
         tokenURL: https://idp.example.test/realms/it-support/protocol/openid-connect/token
         clientID: it-support-gateway

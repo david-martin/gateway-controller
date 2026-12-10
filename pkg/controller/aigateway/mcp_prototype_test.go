@@ -45,6 +45,9 @@ func TestMCPPrototypeConfig(t *testing.T) {
 				t.Fatal(err)
 			}
 			config, policyFile, document := publishPrototypeConfig(t, proxy, policy)
+			if strings.Count(config, "discover: true") != 2 || strings.Contains(config, "\n      tools:") {
+				t.Fatalf("both backends must use discovery without a static catalog:\n%s", config)
+			}
 			for content, fragments := range map[string][]string{
 				config:   {"protocol_profile: stateless", "tool_prefix: knowledge_", "tool_prefix: tickets_", "knowledge-call-fixture", "config_path: /etc/praxis/policies/" + policyFile},
 				document: {variant.audience, variant.role, "delegator/oauth", "delegate(ticket-exchange", "tool: tickets_escalate"},

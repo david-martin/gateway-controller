@@ -29,7 +29,7 @@ type mcpPrototypeInput struct {
 		Providers  []struct {
 			ProviderRef    string `json:"providerRef"`
 			Prefix         string `json:"prefix"`
-			Tool           string `json:"tool"`
+			CallPolicyTool string `json:"callPolicyTool"`
 			FixtureCallKey string `json:"fixtureCallKey"`
 			Exchange       *struct {
 				TokenURL        string `json:"tokenURL"`
@@ -94,16 +94,18 @@ func renderMCPPrototype(input *mcpPrototypeInput, image string) (*coreapi.Proxy,
 		}
 		endpoints[provider.Name] = endpoint
 	}
-	var servers, clusters, routes []prototypeObject
+	var servers, upstreams, routes []prototypeObject
+	var clusters []coreapi.UpstreamCluster
 	for _, mapping := range input.Publication.Providers {
 		endpoint, ok := endpoints[mapping.ProviderRef]
 		if !ok {
 			return nil, nil, fmt.Errorf("provider %q not registered", mapping.ProviderRef)
 		}
-		tool := mapping.Prefix + mapping.Tool
+		tool := mapping.CallPolicyTool
 		servers = append(servers, prototypeObject{"name": mapping.ProviderRef, "cluster": mapping.ProviderRef, "path": endpoint.EscapedPath(), "tool_prefix": mapping.Prefix,
-			"tools": []prototypeObject{{"name": mapping.Tool}}})
-		clusters = append(clusters, prototypeObject{"name": mapping.ProviderRef, "endpoints": []string{endpoint.Host}})
+			"discover": true})
+		clusters = append(clusters, coreapi.UpstreamCluster{Name: mapping.ProviderRef, Endpoints: []string{endpoint.Host}})
+		upstreams = append(upstreams, prototypeObject{"name": mapping.ProviderRef})
 		if exchange := mapping.Exchange; exchange != nil {
 			plugin := "ticket-exchange"
 			plugins = append(plugins, prototypeObject{
@@ -132,7 +134,7 @@ func renderMCPPrototype(input *mcpPrototypeInput, image string) (*coreapi.Proxy,
 	}
 	entries = append(entries,
 		prototypeFilter("mcp-broker", "mcp", prototypeObject{"path": "/mcp", "protocol_profile": "stateless", "servers": servers}),
-		prototypeFilter("mcp-upstreams", "load_balancer", prototypeObject{"clusters": clusters}),
+		prototypeFilter("mcp-upstreams", "load_balancer", prototypeObject{"clusters": upstreams}),
 	)
 	document, err := yaml.Marshal(prototypeObject{"plugins": plugins, "global": prototypeObject{"authentication": []string{"gateway-oidc"}}, "routes": routes})
 	if err != nil {
@@ -140,11 +142,14 @@ func renderMCPPrototype(input *mcpPrototypeInput, image string) (*coreapi.Proxy,
 	}
 	policy.Spec.Document = string(document)
 	proxy := renderProxy(gw, image)
+	proxy.Spec.Clusters = clusters
+	// Both offline smoke-test backends run in the isolated container's network.
+	proxy.Spec.InsecureOptions = &coreapi.InsecureOptions{AllowPrivateEndpoints: new(true)}
 	for i := range proxy.Spec.FilterChains {
 		chain := &proxy.Spec.FilterChains[i]
 		if chain.Name == mcpChainName {
-			// Core lowering copies chain conditions to each filter. Praxis
-			// rejects a conditional security filter, so use an MCP-only listener.
+			// Praxis applies chain conditions to the filters and rejects
+			// conditional security filters. Start with an MCP-only listener.
 			chain.Conditions = nil
 			chain.Filters = entries
 		}
