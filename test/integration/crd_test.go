@@ -8,6 +8,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
@@ -47,6 +48,44 @@ var _ = Describe("Proxy CRD", func() {
 		got := &praxisv1alpha1.Proxy{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), got)).To(Succeed())
 		Expect(got.Spec.Image).To(Equal("example.com/praxis:latest"))
+	})
+
+	// A structural schema prunes status fields it does not declare, so a
+	// submitted status carrying more than the schema — from any writer —
+	// comes back without the undeclared fields. The read-back proves the
+	// pruning, not just that the write was accepted.
+	It("prunes status fields the schema does not declare", func(ctx context.Context) {
+		proxy := &praxisv1alpha1.Proxy{
+			ObjectMeta: metav1.ObjectMeta{
+				GenerateName: "prune-status-",
+				Namespace:    "default",
+			},
+			Spec: validProxySpec(),
+		}
+		Expect(k8sClient.Create(ctx, proxy)).To(Succeed())
+		DeferCleanup(func(ctx context.Context) error {
+			return client.IgnoreNotFound(k8sClient.Delete(ctx, proxy))
+		})
+
+		// A raw merge patch carries no resource-version precondition, so the
+		// controller's concurrent status writes cannot conflict with it.
+		patch := client.RawPatch(types.MergePatchType, []byte(
+			`{"status":{"listeners":[{"name":"http","chainOrder":["main"]}],"availableFilters":["rate_limit"]}}`))
+		Expect(k8sClient.Status().Patch(ctx, proxy, patch)).To(Succeed())
+
+		// The patch was accepted, so the fields reached the apiserver; reading
+		// them back absent proves the schema pruned them rather than stored them.
+		got := &unstructured.Unstructured{}
+		got.SetGroupVersionKind(praxisv1alpha1.GroupVersion.WithKind("Proxy"))
+		Eventually(func(gom Gomega) {
+			gom.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(proxy), got)).To(Succeed())
+			_, listeners, err := unstructured.NestedFieldNoCopy(got.Object, "status", "listeners")
+			gom.Expect(err).NotTo(HaveOccurred())
+			gom.Expect(listeners).To(BeFalse(), "status.listeners must be pruned")
+			_, filters, err := unstructured.NestedFieldNoCopy(got.Object, "status", "availableFilters")
+			gom.Expect(err).NotTo(HaveOccurred())
+			gom.Expect(filters).To(BeFalse(), "status.availableFilters must be pruned")
+		}).Should(Succeed())
 	})
 
 	It("rejects a Proxy with a missing image field", func(ctx context.Context) {
