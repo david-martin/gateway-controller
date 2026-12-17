@@ -4,7 +4,7 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
-ai_rev=fd11af173840a58f48f6ece3be8d52ab3f1a0c77
+ai_rev=e380b0265e64be4d13e8278f1ba13fef5ed7a3e5
 core_rev=de4db9e04ace46ed9e0a6514e296b7554ada73be
 ppe_rev=f66eb93f9630440235ba1c2d0ec9ac537935b21a
 case "$(docker info --format '{{.Architecture}}')" in
