@@ -20,7 +20,7 @@ import (
 	corecontroller "github.com/praxis-proxy/gateway-controller/pkg/controller/praxis"
 )
 
-const prototypeImage = "ghcr.io/praxis-proxy/ai@sha256:b480b63c39d1818ca126c33e4454d9fd50ca128042487454e0c9343c39bdb995"
+const prototypeImage = "praxis-ai-mcp-checkpoint-2:fd11af173840"
 
 func TestMCPPrototypeConfig(t *testing.T) {
 	fixture, err := os.ReadFile("testdata/mcp-service-desk.yaml")
@@ -31,9 +31,9 @@ func TestMCPPrototypeConfig(t *testing.T) {
 	if err := yaml.UnmarshalStrict(fixture, &input); err != nil {
 		t.Fatal(err)
 	}
-	for _, variant := range []struct{ name, audience, role string }{
-		{"default", "it-support-gateway", "support-lead"},
-		{"override", "it-support-publication", "incident-lead"},
+	for _, variant := range []struct{ name, audience string }{
+		{"default", "it-support-gateway"},
+		{"override", "it-support-publication"},
 	} {
 		t.Run(variant.name, func(t *testing.T) {
 			candidate := input
@@ -48,15 +48,42 @@ func TestMCPPrototypeConfig(t *testing.T) {
 			if strings.Count(config, "discover: true") != 2 || strings.Contains(config, "\n      tools:") {
 				t.Fatalf("both backends must use discovery without a static catalog:\n%s", config)
 			}
+			if strings.Count(config, "filter: mcp") != 1 || strings.Count(config, "filter: policy") != 1 ||
+				strings.Count(config, "require_policy: true") != 1 {
+				t.Fatalf("expected one policy-required MCP broker and one policy:\n%s", config)
+			}
+			filterOrder := []string{"name: mcp-broker", "filter: policy", "filter: load_balancer", "filter: credential_injection"}
+			last := -1
+			for _, filter := range filterOrder {
+				position := strings.Index(config, filter)
+				if position <= last {
+					t.Fatalf("expected filter %q after the preceding filter:\n%s", filter, config)
+				}
+				last = position
+			}
 			for content, fragments := range map[string][]string{
-				config:   {"protocol_profile: stateless", "tool_prefix: knowledge_", "tool_prefix: tickets_", "knowledge-call-fixture", "config_path: /etc/praxis/policies/" + policyFile},
-				document: {variant.audience, variant.role, "delegator/oauth", "delegate(ticket-exchange", "tool: tickets_escalate"},
+				config: {
+					"protocol_profile: stateless", "require_policy: true", "tool_prefix: knowledge_", "tool_prefix: tickets_",
+					"config_path: /etc/praxis/policies/" + policyFile, "authenticate_at_head: required", "filter: credential_injection",
+					"header: Authorization", "header_prefix:", "Bearer ",
+					"value: knowledge-call-fixture", "value: tickets-call-fixture",
+				},
+				document: {
+					variant.audience, "subject.id", "knowledge-user", "tickets-user", "mcp.tool.server_id",
+					`subject.id == "knowledge-user" && mcp.tool.server_id == "knowledge-base"`,
+					`subject.id == "tickets-user" && mcp.tool.server_id == "service-desk"`,
+					"has(mcp.tool.server_id)", "custom.mcp.method", "tools/list", "tools/call",
+				},
 			} {
 				for _, fragment := range fragments {
 					if !strings.Contains(content, fragment) {
 						t.Errorf("generated file is missing %q:\n%s", fragment, content)
 					}
 				}
+			}
+			if strings.Count(document, "cel:") != 1 || strings.Contains(document, "routes:") ||
+				strings.Contains(document, "subject.roles") || strings.Contains(document, "delegator/oauth") {
+				t.Fatalf("expected one aggregate CEL rule without per-tool routes or token exchange:\n%s", document)
 			}
 			if out := os.Getenv("MCP_PROTOTYPE_OUTPUT"); out != "" {
 				dir := filepath.Join(out, variant.name)

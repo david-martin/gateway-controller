@@ -17,33 +17,25 @@ import (
 
 // These inputs belong to the offline prototype, not the Kubernetes API.
 type mcpPrototypeInput struct {
-	Tenant        gatewayapi.Tenant    `json:"tenant"`
-	Gateway       gatewayapi.AIGateway `json:"gateway"`
-	MCPGovernance prototypeGovernance  `json:"mcpGovernance"`
-	Providers     []struct {
+	Tenant    gatewayapi.Tenant    `json:"tenant"`
+	Gateway   gatewayapi.AIGateway `json:"gateway"`
+	Providers []struct {
 		Name     string `json:"name"`
 		Endpoint string `json:"endpoint"`
 	} `json:"providers"`
 	Publication struct {
 		Governance prototypeGovernance `json:"governance"`
 		Providers  []struct {
-			ProviderRef    string `json:"providerRef"`
-			Prefix         string `json:"prefix"`
-			CallPolicyTool string `json:"callPolicyTool"`
-			FixtureCallKey string `json:"fixtureCallKey"`
-			Exchange       *struct {
-				TokenURL        string `json:"tokenURL"`
-				ClientID        string `json:"clientID"`
-				Audience        string `json:"audience"`
-				ClientSecretEnv string `json:"clientSecretEnv"`
-			} `json:"exchange"`
+			ProviderRef     string   `json:"providerRef"`
+			Prefix          string   `json:"prefix"`
+			FixtureCallKey  string   `json:"fixtureCallKey"`
+			AllowedSubjects []string `json:"allowedSubjects"`
 		} `json:"providers"`
 	} `json:"publication"`
 }
 
 type prototypeGovernance struct {
 	Audiences []string `json:"audiences"`
-	ToolRole  string   `json:"toolRole"`
 }
 
 type prototypeObject = map[string]any
@@ -64,10 +56,6 @@ func renderMCPPrototype(input *mcpPrototypeInput, image string) (*coreapi.Proxy,
 	if len(input.Publication.Governance.Audiences) != 0 {
 		audiences = input.Publication.Governance.Audiences
 	}
-	role := input.Publication.Governance.ToolRole
-	if role == "" {
-		role = input.MCPGovernance.ToolRole
-	}
 	plugins := []prototypeObject{{
 		"name": "gateway-oidc", "kind": "identity/jwt", "hooks": []string{"identity.resolve"}, "on_error": "fail",
 		"config": prototypeObject{
@@ -79,9 +67,8 @@ func renderMCPPrototype(input *mcpPrototypeInput, image string) (*coreapi.Proxy,
 		},
 	}}
 	policy := &coreapi.Policy{ObjectMeta: metav1.ObjectMeta{Name: gw.Name + "-mcp", Namespace: gw.Namespace}}
-	entries := []coreapi.FilterEntry{
-		prototypeFilter("mcp-classify", "mcp", nil),
-		{Name: "mcp-policy", Ref: &coreapi.FilterReference{Group: coreapi.Group, Kind: coreapi.PolicyKind, Name: policy.Name}, FailureMode: new(defaultFailureMode)},
+	policy.Spec.Filter = &coreapi.PolicyFilterConfig{
+		AuthenticateAtHead: new(coreapi.PolicyAuthenticateAtHeadRequired),
 	}
 	endpoints := make(map[string]*url.URL, len(input.Providers))
 	for _, provider := range input.Providers {
@@ -94,49 +81,61 @@ func renderMCPPrototype(input *mcpPrototypeInput, image string) (*coreapi.Proxy,
 		}
 		endpoints[provider.Name] = endpoint
 	}
-	var servers, upstreams, routes []prototypeObject
+	var servers, upstreams, credentials []prototypeObject
 	var clusters []coreapi.UpstreamCluster
+	var authorizedCalls []string
 	for _, mapping := range input.Publication.Providers {
 		endpoint, ok := endpoints[mapping.ProviderRef]
 		if !ok {
 			return nil, nil, fmt.Errorf("provider %q not registered", mapping.ProviderRef)
 		}
-		tool := mapping.CallPolicyTool
 		servers = append(servers, prototypeObject{"name": mapping.ProviderRef, "cluster": mapping.ProviderRef, "path": endpoint.EscapedPath(), "tool_prefix": mapping.Prefix,
 			"discover": true})
 		clusters = append(clusters, coreapi.UpstreamCluster{Name: mapping.ProviderRef, Endpoints: []string{endpoint.Host}})
 		upstreams = append(upstreams, prototypeObject{"name": mapping.ProviderRef})
-		if exchange := mapping.Exchange; exchange != nil {
-			plugin := "ticket-exchange"
-			plugins = append(plugins, prototypeObject{
-				"name": plugin, "kind": "delegator/oauth", "hooks": []string{"token.delegate"},
-				"capabilities": []string{"read_inbound_credentials", "write_delegated_tokens"},
-				"config": prototypeObject{"token_endpoint": exchange.TokenURL, "client_id": exchange.ClientID,
-					"client_secret_source": prototypeObject{"kind": "env_var", "name": exchange.ClientSecretEnv}},
-			})
-			routes = append(routes, prototypeObject{"tool": tool, "authorization": prototypeObject{
-				"pre_invocation": []any{
-					prototypeObject{"cel": prototypeObject{"expr": fmt.Sprintf("has(subject.roles) && %q in subject.roles", role)}},
-					fmt.Sprintf("delegate(%s, target: %s, audience: %s)", plugin, mapping.ProviderRef, exchange.Audience),
-				},
-			}})
-		} else if strings.HasSuffix(mapping.FixtureCallKey, "-fixture") {
-			// Deliberately public sentinel, not a way to transport real Secrets.
-			entry := prototypeFilter("knowledge-call-key", "headers", prototypeObject{
-				"request_set":    []prototypeObject{{"name": "X-Tool-Call-Key", "value": mapping.FixtureCallKey}},
-				"request_remove": []string{"Authorization"},
-			})
-			entry.Conditions = []coreapi.RequestCondition{{When: &coreapi.RequestMatch{Headers: map[string]string{"x-praxis-mcp-method": "tools/call", "x-praxis-mcp-name": tool}}}}
-			entries = append(entries, entry)
-		} else {
-			return nil, nil, fmt.Errorf("provider %q requires exchange or a public fixture call key", mapping.ProviderRef)
+		if !strings.HasSuffix(mapping.FixtureCallKey, "-fixture") {
+			return nil, nil, fmt.Errorf("provider %q requires a fixture bearer credential", mapping.ProviderRef)
+		}
+		// Credential injection replaces the caller's Authorization header.
+		// These public sentinels are only for the offline fixture.
+		credentials = append(credentials, prototypeObject{
+			"name": mapping.ProviderRef, "header": "Authorization", "header_prefix": "Bearer ",
+			"value": mapping.FixtureCallKey,
+		})
+		for _, subject := range mapping.AllowedSubjects {
+			authorizedCalls = append(authorizedCalls, fmt.Sprintf("(subject.id == %q && mcp.tool.server_id == %q)", subject, mapping.ProviderRef))
 		}
 	}
-	entries = append(entries,
-		prototypeFilter("mcp-broker", "mcp", prototypeObject{"path": "/mcp", "protocol_profile": "stateless", "servers": servers}),
+	entries := []coreapi.FilterEntry{
+		prototypeFilter("mcp-broker", "mcp", prototypeObject{
+			"path": "/mcp", "protocol_profile": "stateless", "require_policy": true, "servers": servers,
+		}),
+		{Name: "mcp-policy", Ref: &coreapi.FilterReference{Group: coreapi.Group, Kind: coreapi.PolicyKind, Name: policy.Name}, FailureMode: new(defaultFailureMode)},
 		prototypeFilter("mcp-upstreams", "load_balancer", prototypeObject{"clusters": upstreams}),
+		prototypeFilter("mcp-upstream-credentials", "credential_injection", prototypeObject{"clusters": credentials}),
+	}
+	authorizedCallExpression := "false"
+	if len(authorizedCalls) != 0 {
+		authorizedCallExpression = "(" + strings.Join(authorizedCalls, " || ") + ")"
+	}
+	authorization := fmt.Sprintf(
+		`custom.mcp.method == "tools/list" ||
+(custom.mcp.method == "tools/call" && has(subject.id) &&
+ has(mcp.tool.server_id) && %s)`,
+		authorizedCallExpression,
 	)
-	document, err := yaml.Marshal(prototypeObject{"plugins": plugins, "global": prototypeObject{"authentication": []string{"gateway-oidc"}}, "routes": routes})
+	document, err := yaml.Marshal(prototypeObject{
+		"plugins": plugins,
+		"global": prototypeObject{
+			"authentication": []string{"gateway-oidc"},
+			"pdp":            []prototypeObject{{"kind": "cel"}},
+			"authorization": prototypeObject{
+				"pre_invocation": []prototypeObject{{
+					"cel": prototypeObject{"expr": authorization},
+				}},
+			},
+		},
+	})
 	if err != nil {
 		return nil, nil, err
 	}

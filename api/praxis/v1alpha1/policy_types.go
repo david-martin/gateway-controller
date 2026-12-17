@@ -42,6 +42,11 @@ type PolicySpec struct {
 
 // PolicyFilterConfig provides typed options for the native policy filter.
 type PolicyFilterConfig struct {
+	// authenticateAtHead requires caller authentication before earlier filters
+	// can read the request body or start discovery. Unset preserves native scheduling.
+	// +optional
+	AuthenticateAtHead *PolicyAuthenticateAtHeadMode `json:"authenticateAtHead,omitempty"`
+
 	// bodyAccess controls body access mode: read_only (default) or read_write.
 	// +optional
 	// +kubebuilder:default="read_only"
@@ -91,6 +96,15 @@ type PolicyFilterConfig struct {
 	// +optional
 	ContextMeta *PolicyContextMeta `json:"contextMeta,omitempty"`
 }
+
+// PolicyAuthenticateAtHeadMode selects when a policy filter authenticates.
+// +kubebuilder:validation:Enum=off;required
+type PolicyAuthenticateAtHeadMode string
+
+const (
+	PolicyAuthenticateAtHeadOff      PolicyAuthenticateAtHeadMode = "off"
+	PolicyAuthenticateAtHeadRequired PolicyAuthenticateAtHeadMode = "required"
+)
 
 // PolicyLLMOptions provides inference policy options.
 type PolicyLLMOptions struct {

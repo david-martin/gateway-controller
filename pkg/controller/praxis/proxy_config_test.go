@@ -786,7 +786,7 @@ func TestRenderProxyConfig_PolicyRef(t *testing.T) {
 		if filter["config_path"] != "/etc/praxis/policies/my-ns_local-policy.yaml" {
 			t.Errorf("config_path: %v", filter["config_path"])
 		}
-		for _, key := range []string{"body_access", "llm", "context_meta"} {
+		for _, key := range []string{"authenticate_at_head", "body_access", "llm", "context_meta"} {
 			if _, ok := filter[key]; ok {
 				t.Errorf("unset policy filter option %q must not render", key)
 			}
@@ -801,6 +801,7 @@ func TestRenderProxyConfig_PolicyFilterConfig(t *testing.T) {
 	t.Parallel()
 
 	readWrite := praxisv1alpha1.BodyAccessReadWrite
+	authenticateAtHead := praxisv1alpha1.PolicyAuthenticateAtHeadRequired
 	initTimeout := int32(45)
 	maxBuffer := int64(2097152)
 	allowPrivateIdp := true
@@ -828,6 +829,7 @@ func TestRenderProxyConfig_PolicyFilterConfig(t *testing.T) {
 		Spec: praxisv1alpha1.PolicySpec{
 			Document: "kind: policy-document",
 			Filter: &praxisv1alpha1.PolicyFilterConfig{
+				AuthenticateAtHead:      &authenticateAtHead,
 				BodyAccess:              &readWrite,
 				InitTimeoutSeconds:      &initTimeout,
 				MaxBufferBytes:          &maxBuffer,
@@ -858,6 +860,9 @@ func TestRenderProxyConfig_PolicyFilterConfig(t *testing.T) {
 		t.Fatalf("invalid YAML: %v", err)
 	}
 	filter := parsed.FilterChains[0].Filters[0]
+	if filter["authenticate_at_head"] != "required" {
+		t.Errorf("authenticate_at_head: %v", filter["authenticate_at_head"])
+	}
 	if filter["body_access"] != "read_write" {
 		t.Errorf("body_access: %v", filter["body_access"])
 	}

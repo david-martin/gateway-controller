@@ -828,6 +828,9 @@ func applyPolicyFilterConfig(filter map[string]any, config *praxisv1alpha1.Polic
 	if config == nil {
 		return
 	}
+	if config.AuthenticateAtHead != nil {
+		filter["authenticate_at_head"] = string(*config.AuthenticateAtHead)
+	}
 	if config.BodyAccess != nil {
 		filter["body_access"] = string(*config.BodyAccess)
 	}

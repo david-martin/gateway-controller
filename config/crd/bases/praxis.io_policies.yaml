@@ -119,6 +119,14 @@ spec:
                     description: allowPrivateIdp requires an explicitly authorized
                       runtime capability.
                     type: boolean
+                  authenticateAtHead:
+                    description: |-
+                      authenticateAtHead requires caller authentication before earlier filters
+                      can read the request body or start discovery. Unset preserves native scheduling.
+                    enum:
+                    - "off"
+                    - required
+                    type: string
                   bodyAccess:
                     default: read_only
                     description: 'bodyAccess controls body access mode: read_only

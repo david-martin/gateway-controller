@@ -22,8 +22,6 @@ gateway:
         - type: OIDC
           issuerURL: https://idp.example.test/realms/it-support
           audiences: [it-support-gateway]
-mcpGovernance:
-  toolRole: support-lead
 providers:
   - name: knowledge-base
     endpoint: http://127.0.0.1:18081/mcp
@@ -32,17 +30,12 @@ providers:
 publication:
   governance:
     audiences: [it-support-publication]
-    toolRole: incident-lead
   providers:
     - providerRef: knowledge-base
       prefix: knowledge_
-      callPolicyTool: knowledge_search
       fixtureCallKey: knowledge-call-fixture
+      allowedSubjects: [knowledge-user]
     - providerRef: service-desk
       prefix: tickets_
-      callPolicyTool: tickets_escalate
-      exchange:
-        tokenURL: https://idp.example.test/realms/it-support/protocol/openid-connect/token
-        clientID: it-support-gateway
-        audience: service-desk
-        clientSecretEnv: MCP_PROTOTYPE_EXCHANGE_SECRET
+      fixtureCallKey: tickets-call-fixture
+      allowedSubjects: [tickets-user]
