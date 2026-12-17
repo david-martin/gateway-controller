@@ -722,10 +722,10 @@ Applying policy to list candidates is Praxis runtime work, not a separate
 API field. See the [worked policy example](mcp.md#tool-authorization).
 
 The YAML shape for supplying native policy is provisional. The
-[controller prototype](api.md#55-mcp-publication-and-agent-routing-uc6)
-will verify that gateway defaults, publication overrides, and distinct
-upstream credentials for backends in one publication can generate
-configuration that Praxis accepts.
+[controller prototype](mcp.md#tool-authorization) loaded both the gateway
+authentication default and publication override with distinct fixed
+call credentials for two backends in one publication. It did not verify
+PPE delegation or establish the final governance YAML.
 
 ### Upstream authentication
 

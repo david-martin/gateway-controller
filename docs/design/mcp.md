@@ -191,9 +191,9 @@ Configure native delegation policy in publication governance. `it-support`
 needs all three backend rules below, `knowledge-search` needs only the
 knowledge-base rule, and `first-line-support` needs the knowledge-base and
 service-desk rules. Select credentials using the trusted resolved backend,
-not the caller's selector header. The controller prototype will inform the
-governance YAML, and the generated configuration must be run in Praxis to
-verify which backend attribute PPE can use at each decision point.
+not the caller's selector header. The prototype verified backend-aware call
+authorization and fixed cluster credential injection. The delegation rules
+below describe the proposed flows, not what the prototype verified.
 
 ## Call the knowledge base with a separate API key
 
@@ -243,46 +243,38 @@ Passthrough is an explicit opt-in. Review which components receive the token and
 
 ## Tool authorization
 
-This native Praxis policy fragment illustrates call authorization. The
-gateway uses its generated JWT authentication configuration and the
-[Keycloak claim mapper](https://github.com/praxis-proxy/policy/blob/main/crates/builtins/src/plugins/identity_jwt/presets/keycloak.json)
-to populate `subject.roles` from the verified token's `realm_access.roles` claim.
+The [controller prototype](https://github.com/praxis-proxy/gateway-controller/pull/159)
+renders one stateless broker with `require_policy: true` and one PPE filter
+with `authenticate_at_head: required`. It does not render per-tool PPE routes
+or a static tool catalog.
 
-The call flows show the intended order. Praxis may need to classify and
-resolve the backend locally first, then authenticate and authorize in one
-PPE filter instead of putting separate policy filters around the MCP filter.
-Local resolution does not send an upstream request or delegate credentials.
+1. PPE authenticates the caller at request head, before upstream discovery.
+2. The broker resolves the public tool name to a backend. On a cold lookup,
+   this can send `tools/list` using discovery credentials. The broker saves
+   the resolved target.
+3. The same PPE filter evaluates aggregate CEL. `mcp.tool.server_id` is the
+   broker's resolved server ID, not a client header. `mcp.tool.name` is the
+   backend's original tool name, without the public prefix.
+4. On approval, Praxis uses the saved target without resolving it again.
+   Cluster credential injection replaces the caller's Authorization header
+   with that cluster's fixed call credential before dispatch.
 
-```yaml
-routes:
-  - tool: knowledge_search
-    authorization:
-      pre_invocation:
-        - cel:
-            expr: "has(subject.roles) && 'knowledge-reader' in subject.roles"
-  - tool: tickets_lookup
-    authorization:
-      pre_invocation:
-        - cel:
-            expr: "has(subject.roles) && 'support-agent' in subject.roles"
-  - tool: tickets_escalate
-    authorization:
-      pre_invocation:
-        - cel:
-            expr: "has(subject.roles) && 'support-lead' in subject.roles"
-  - tool: devices_diagnose
-    authorization:
-      pre_invocation:
-        - cel:
-            expr: "has(subject.roles) && 'endpoint-admin' in subject.roles"
-```
+The example's role checks can combine the resolved server and original tool
+name with `subject.roles` from the verified JWT. The prototype used JWT
+subjects with opposite backend grants so that each backend was tested for both
+allow and deny. Checking calls does not filter list results: [AI #2328](https://github.com/praxis-proxy/ai/issues/2328)
+tracks list authorization separately.
 
-These [native APL tool routes](https://github.com/praxis-proxy/praxis/blob/main/docs/filters/http/security/policy.md)
-assume that the classifier presents public tool names to PPE before prefix
-stripping. Use the routes for the tools exposed by each publication. For
-example, a caller without `support-lead` is denied when calling
-`tickets_escalate` on the full publication, before any token exchange.
+Both generated variants passed native validation and the cold request matrix.
+Invalid caller credentials caused no upstream requests. CEL denials never
+sent `tools/call` upstream. Allowed calls reached only the approved backend
+with its own credential. The same security checks held after priming, but
+the broker repeated discovery: [AI #2575](https://github.com/praxis-proxy/ai/issues/2575)
+blocks warm-cache verification.
 
-`pre_invocation` checks calls only. The intended list policy also omits tools
-that callers cannot invoke. [Praxis #2328](https://github.com/praxis-proxy/ai/issues/2328)
-tracks the list-policy hook; this fragment does not implement it.
+The run used the draft runtimes [AI #2504](https://github.com/praxis-proxy/ai/pull/2504)
+at `fd11af173840a58f48f6ece3be8d52ab3f1a0c77` and
+[Core #1805](https://github.com/praxis-proxy/praxis/pull/1805)
+at `de4db9e04ace46ed9e0a6514e296b7554ada73be`, with PPE at
+`f66eb93f9630440235ba1c2d0ec9ac537935b21a`. The results do not establish
+behavior on the unmodified baseline.
