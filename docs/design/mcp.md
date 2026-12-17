@@ -265,15 +265,15 @@ subjects with opposite backend grants so that each backend was tested for both
 allow and deny. Checking calls does not filter list results: [AI #2328](https://github.com/praxis-proxy/ai/issues/2328)
 tracks list authorization separately.
 
-Both generated variants passed native validation and the cold request matrix.
-Invalid caller credentials caused no upstream requests. CEL denials never
-sent `tools/call` upstream. Allowed calls reached only the approved backend
-with its own credential. The same security checks held after priming, but
-the broker repeated discovery: [AI #2575](https://github.com/praxis-proxy/ai/issues/2575)
-blocks warm-cache verification.
+Both generated variants passed native validation and all 20 cold- and
+warm-cache checks. Invalid caller credentials caused no upstream requests.
+CEL denials never sent `tools/call` upstream. Allowed calls reached only the
+approved backend with its own credential. After priming, authenticated
+calls reused the shared discovery cache without sending another `tools/list`.
+The fixture uses anonymous discovery with no caller-dependent filters.
 
 The run used the draft runtimes [AI #2504](https://github.com/praxis-proxy/ai/pull/2504)
-at `fd11af173840a58f48f6ece3be8d52ab3f1a0c77` and
+at `e380b0265e64be4d13e8278f1ba13fef5ed7a3e5` and
 [Core #1805](https://github.com/praxis-proxy/praxis/pull/1805)
 at `de4db9e04ace46ed9e0a6514e296b7554ada73be`, with PPE at
 `f66eb93f9630440235ba1c2d0ec9ac537935b21a`. The results do not establish
