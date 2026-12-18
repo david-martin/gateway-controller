@@ -273,7 +273,7 @@ calls reused the shared discovery cache without sending another `tools/list`.
 The fixture uses anonymous discovery with no caller-dependent filters.
 
 The run used the draft runtimes [AI #2504](https://github.com/praxis-proxy/ai/pull/2504)
-at `e380b0265e64be4d13e8278f1ba13fef5ed7a3e5` and
+at `10e90194cc66fa2fa21c52428a9cd3fe2cbf0833` and
 [Core #1805](https://github.com/praxis-proxy/praxis/pull/1805)
 at `de4db9e04ace46ed9e0a6514e296b7554ada73be`, with PPE at
 `f66eb93f9630440235ba1c2d0ec9ac537935b21a`. The results do not establish
