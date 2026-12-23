@@ -53,7 +53,7 @@ readiness for the current specification.
 | AIGateway | Its Tenant is ready, gateway configuration and required references are valid, the generated configuration is applied, and the backing runtime reports ready for that configuration. |
 | ModelProvider | Its Tenant is ready, its format and connection target are valid, any Service reference resolves, and configured credential references and Secret keys resolve and are authorized. |
 | Model | Its Tenant and referenced ModelProviders are ready, its configuration is valid, it wins any published-name conflict, and it is configured on every inference-enabled gateway belonging to its Tenant, each of which must be ready. |
-| MCPProvider | Required references resolve and the controller can generate valid backend and discovery settings. It has rendered the settings needed on eligible gateways, if any. No publication is required. |
+| MCPProvider | Required references resolve and the controller can generate valid backend and discovery settings. No publication or eligible gateway is required. |
 | MCPPublication | All provider references resolve to ready MCPProviders in the same namespace and Tenant, the aggregate is valid, and the controller has written it into the Praxis configuration for every eligible gateway. At least one eligible gateway is required. |
 
 A Model with no inference-enabled gateways has `Ready=False`, reason
@@ -580,8 +580,10 @@ shared catalogs. Authenticate the caller before caller-scoped discovery.
 
 - `tenantRef` resolves in the provider's namespace. A configured discovery
   Secret must resolve there and be authorized for use by the Tenant.
-- A provider can be ready before any MCPPublication or MCP-enabled gateway exists. When
-  a gateway becomes eligible, the controller writes its backend settings there.
+- A provider can be ready before any MCPPublication or MCP-enabled gateway exists.
+  The controller writes its backend settings to a gateway only when a publication
+  on that gateway references the provider. Writing the configuration to every
+  eligible gateway is part of publication readiness, not provider readiness.
 - A missing referenced Secret blocks readiness. A runtime discovery failure
   does not: [readiness](#readiness-by-resource) describes configuration, not
   backend health or the contents of a catalog.
@@ -625,9 +627,9 @@ An MCPPublication publishes one aggregate from a nonempty list of MCPProviders.
 | `providers[].providerRef` | Required reference to an MCPProvider in the same namespace and Tenant. |
 | `providers[].prefix` | Public name prefix for this provider within the aggregate. Optional for shared tool discovery, nonempty for per-user tool discovery and for `ui://` resource federation. |
 | `match.path` | Exact public path to attach to. Defaults to `/mcp`. Only gateways that enable this path publish the aggregate. |
-| `match.header` | Optional single exact match with required `name` and `value`. Omit to select requests without that path's selector header. |
-| `catalog.tools` | Optional allowlist of exact public tool names. Omit for all discovered tools; `[]` exposes none. |
-| `catalog.prompts` | Optional allowlist of exact public prompt names. Omit for all discovered prompts; `[]` exposes none. |
+| `match.header` | Optional single exact match with a required `name` and a nonempty `value`. Omit to select requests without that path's selector header. |
+| `catalog.tools` | Optional allowlist of exact public tool names. Omit to leave all discovered tools eligible for caller authorization; `[]` exposes no tools. |
+| `catalog.prompts` | Optional allowlist of exact public prompt names. Omit to leave all discovered prompts eligible for caller authorization; `[]` exposes no prompts. |
 | `governance` | Optional aggregate-level policy. It can override the gateway's MCP inbound authentication and authorization independently and configure upstream delegation. No governance fields on individual provider mappings. |
 
 ### Namespace, validation and publication
@@ -637,11 +639,16 @@ publishes it to the Tenant's MCP-enabled gateways that enable its match path
 and have controller-managed Proxies. It leaves external `spec.proxyRef` Proxies
 untouched and excludes them from publication readiness.
 
-If any referenced provider is missing or not ready, or if there are no eligible
-gateways, the aggregate stays unpublished with `Ready=False`, reason
-`DependencyNotReady`, and a message identifying the dependency. A per-user
-entry without a prefix is invalid and the aggregate is not published. Provider
-and gateway changes trigger reconciliation without reapplying the publication.
+The controller does not publish a new aggregate until all referenced providers
+are ready and at least one gateway is eligible. Until then, it reports
+`Ready=False` with reason `DependencyNotReady` and names the unmet dependency.
+A per-user entry without a prefix is invalid and the aggregate is not published.
+Provider and gateway changes trigger reconciliation without reapplying the
+publication.
+
+Open question: if a provider becomes unready without being deleted, does the
+controller withdraw the existing aggregate or keep serving its last accepted
+configuration?
 
 If the controller can configure only some eligible gateways, it keeps the
 successful configurations and reports `Ready=False` with the remaining
@@ -655,10 +662,11 @@ The request must match the exact path and, if specified, the header value.
 Header names are case-insensitive; values are matched exactly. All
 header-based matches on an enabled path must use the same header name.
 A request without that selector header uses the aggregate with no header
-match, if present. A request with an unknown value or multiple values for
-that selector header fails without falling back. Other headers do not
-affect aggregate selection. Use the same selection for lists, calls, and
-retrieval. Providers outside the selected aggregate are not routable there.
+match, if present. A request with an empty or unknown value, or with multiple
+values for that selector header, fails without falling back or contacting a
+provider. Other headers do not affect aggregate selection. Use the same
+selection for lists, calls, and retrieval. Providers outside the selected
+aggregate are not routable there.
 
 Duplicate headerless selectors, duplicate path/name/value selectors, and
 mixed selector header names on the same enabled path are configuration
@@ -736,21 +744,21 @@ caller-specific Vault lookup. Rules that vary by backend belong in native
 policy, not in per-provider API fields. Policy must receive a trusted backend
 identity from routing, not from a caller-supplied header. Verify both paths:
 
-- **`tools/call`:** The intended order is authenticate when configured, resolve
-  the backend, then authorize. Select credentials and dispatch only after
-  authorization. Praxis may instead classify and resolve the backend locally
-  first, then authenticate and authorize in one PPE filter. That earlier
-  resolution must not contact an upstream or delegate credentials. Verify
-  that two backends can use different rules and credentials, and that a
-  denied call sends no upstream request.
+- **`tools/call`:** Authenticate the caller when configured, then resolve the
+  tool to a backend. On a cache miss, resolution can send `tools/list` using
+  the configured discovery credential. Policy authorizes the resolved tool
+  and backend. If policy denies the call, Praxis does not select a call
+  credential or send `tools/call` upstream.
 - **Per-user `tools/list`:** Authenticate the caller before discovery. Each
   upstream fetch exposes its own target to policy before credential selection.
   Verify that two caller-scoped backends receive only the credentials selected
   for their respective targets.
 
-The exact policy attribute and wiring are open. Verify both paths by running
-the controller-generated configuration in Praxis; loading the configuration
-alone does not prove that PPE receives the target before each decision.
+The pinned prototype used `mcp.tool.server_id` for call authorization. How PPE
+receives the backend identity for policy-managed credential binding, on calls
+and per-user discovery, remains open. Verify both paths by running the
+controller-generated configuration in Praxis; loading the configuration alone
+does not prove that PPE receives the target before each decision.
 
 For per-user discovery use exchange or explicit passthrough for upstream
 `tools/list` and `tools/call`. Enable passthrough only for the intended backend.

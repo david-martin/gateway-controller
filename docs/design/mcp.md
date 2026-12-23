@@ -9,9 +9,10 @@ prompt.
 
 This example is illustrative, not apply-ready. The
 [enabled gateway paths](api-v1alpha1.md#capability-configuration) do not
-change any backend endpoint. Native policy attachment and the resolved
-backend attribute are open, so upstream delegation is described below rather
-than shown as runnable policy.
+change any backend endpoint. The prototype used `mcp.tool.server_id` for call
+authorization. The native policy YAML shape and the wiring for policy-managed
+credential binding remain open, so the examples describe delegation rather
+than showing runnable policy.
 
 ## Configuration
 
@@ -173,9 +174,10 @@ spec:
 | `/mcp/knowledge` | `knowledge-search` | An internal search bot uses the same knowledge base without access to tickets or device tools on this path. |
 | `/mcp` with `X-Mcp-Virtualserver: it-support/first-line-support` | `first-line-support` | A triage assistant can search articles, look up tickets, and use the troubleshooting prompt. |
 
-An unknown selector value on `/mcp` fails without falling back. The knowledge
-path has no header matcher. All three publications inherit the gateway's OIDC
-settings. Each path has its own unauthenticated OAuth metadata document.
+An empty, unknown, or repeated selector value on `/mcp` fails without falling
+back or contacting a provider. The knowledge path has no header matcher. All
+three publications inherit the gateway's OIDC settings. Each path has its own
+unauthenticated OAuth metadata document.
 
 The header selects a catalog, not a role. For example, a support lead can
 escalate a ticket on the full publication, but `tickets_escalate` is neither
@@ -248,7 +250,7 @@ renders one stateless broker with `require_policy: true` and one PPE filter
 with `authenticate_at_head: required`. It does not render per-tool PPE routes
 or a static tool catalog.
 
-1. PPE authenticates the caller at request head, before upstream discovery.
+1. PPE authenticates the caller before upstream discovery.
 2. The broker resolves the public tool name to a backend. On a cold lookup,
    this can send `tools/list` using discovery credentials. The broker saves
    the resolved target.
@@ -259,17 +261,21 @@ or a static tool catalog.
    Cluster credential injection replaces the caller's Authorization header
    with that cluster's fixed call credential before dispatch.
 
-The example's role checks can combine the resolved server and original tool
-name with `subject.roles` from the verified JWT. The prototype used JWT
-subjects with opposite backend grants so that each backend was tested for both
-allow and deny. Checking calls does not filter list results: [AI #2328](https://github.com/praxis-proxy/ai/issues/2328)
+The proposed policy can check the caller's roles (`subject.roles`), the resolved
+server, and the original tool name. The prototype checked `subject.id` and
+`mcp.tool.server_id`, using two JWT subjects so each backend had an allowed
+and a denied case. Checking calls does not filter list results: [AI #2328](https://github.com/praxis-proxy/ai/issues/2328)
 tracks list authorization separately.
 
-Both generated variants passed native validation and all 20 cold- and
-warm-cache checks. Invalid caller credentials caused no upstream requests.
-CEL denials never sent `tools/call` upstream. Allowed calls reached only the
-approved backend with its own credential. After priming, authenticated
-calls reused the shared discovery cache without sending another `tools/list`.
+Both generated configurations passed native validation. Each passed five
+cold-cache and five warm-cache call checks, for 20 checks total on the pinned
+runtime. Invalid caller credentials caused no upstream requests.
+This run did not establish rejection before the request body is read.
+[Core #2005](https://github.com/praxis-proxy/praxis/issues/2005) tracks that
+verification. CEL denials never sent `tools/call` upstream. Allowed calls
+reached only the approved backend with its own credential. After priming,
+authenticated calls reused the shared discovery cache without sending
+another `tools/list`.
 The fixture uses anonymous discovery with no caller-dependent filters.
 
 The run used the draft runtimes [AI #2504](https://github.com/praxis-proxy/ai/pull/2504)
